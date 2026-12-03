@@ -4683,7 +4683,31 @@ def _dash_tf_analysis(tv_symbol, interval):
         if votes:
             technical_score = round(sum(votes) / len(votes) * 100)
 
+    # VWAP: intraday = session VWAP (resets daily, existing compute_vwap); 1D = rolling
+    # 20-bar VWAP. None when the feed carries no volume (e.g. spot FX/oil CFDs).
+    vwap = None
+    if sum((c.get('volume', 0) or 0) for c in candles[-60:]) > 0:
+        try:
+            if interval == '1d':
+                w = candles[-20:]
+                vv = sum((c.get('volume', 0) or 0) for c in w)
+                vwap = round(sum((c['high'] + c['low'] + c['close']) / 3 * (c.get('volume', 0) or 0) for c in w) / vv, 2) if vv > 0 else None
+            else:
+                vwap = round(compute_vwap(candles)[-1]['value'], 2)
+        except Exception:
+            vwap = None
+    # ATR(14), Wilder — used by the DSSE trade plan for stop/target sizing
+    atr = None
+    if len(candles) > 15:
+        trs = [max(candles[i]['high'] - candles[i]['low'], abs(candles[i]['high'] - candles[i-1]['close']),
+                   abs(candles[i]['low'] - candles[i-1]['close'])) for i in range(1, len(candles))]
+        atr = sum(trs[:14]) / 14
+        for t in trs[14:]:
+            atr = (atr * 13 + t) / 14
+        atr = round(atr, 4)
+
     data = {
+        'vwap': vwap, 'atr': atr,
         'lastPrice': round(last, 2), 'sma20': round(sma20, 2), 'trendBias': trend,
         'support': support, 'resistance': resistance,
         'superTrend': super_trend, 'emaCross': ema_cross,
@@ -4730,6 +4754,110 @@ def _dash_entry_side(out):
         side = 'SHORT'
     return entry, side
 
+def _dash_dsse(out):
+    """Deterministic Direction / Structure / Setup / Entry plan from the multi-timeframe
+    read (no Claude call). Direction = weighted vote of bias + SuperTrend + EMA 5/13
+    (+ VWAP side) across timeframes, higher TFs weigh more. Levels: entry at LTP (or a
+    pullback level), SL beyond the nearest 15m/1H swing level padded by 0.25 ATR (clamped
+    to 0.75-2.5 ATR), TP1/TP2 at 1.5R/3R. Educational read, not advice."""
+    W = {'1d': 3.0, '1h': 2.0, '30m': 1.5, '15m': 1.0, '5m': 0.5}
+    tot = wsum = 0.0
+    per_tf = {}
+    for tf, w in W.items():
+        r = out.get(tf)
+        if not r:
+            continue
+        v, n = 0.0, 0
+        if r.get('superTrend'):
+            v += 1 if r['superTrend']['direction'] == 'bullish' else -1; n += 1
+        if r.get('emaCross'):
+            v += 1 if r['emaCross']['state'] == 'bullish' else -1; n += 1
+        v += {'up': 1, 'down': -1}.get(r.get('trendBias'), 0); n += 1
+        if r.get('vwap') is not None:
+            v += 1 if r['lastPrice'] > r['vwap'] else -1; n += 1
+        per_tf[tf] = v / n
+        tot += w * v / n; wsum += w
+    if not wsum:
+        return None
+    score = tot / wsum                     # -1 .. +1
+    direction = 'LONG' if score >= 0.3 else ('SHORT' if score <= -0.3 else 'NO TRADE')
+    strength = int(round(abs(score) * 100))
+    side = 1 if direction == 'LONG' else -1
+
+    # reference TF for levels: 15m, else 1h, else whatever exists
+    ref = next((out[t] for t in ('15m', '1h', '30m', '5m', '1d') if out.get(t) and out[t].get('atr')), None)
+    hi = out.get('1h') or out.get('1d') or ref
+    last = (out.get('5m') or out.get('15m') or ref or {}).get('lastPrice')
+    comments = []
+    d1, h1, m15, m5 = out.get('1d'), out.get('1h'), out.get('15m'), out.get('5m')
+    def tr(r): return r['trendBias'] if r else 'n/a'
+    comments.append('Timeframe alignment: ' + ', '.join('%s %+.0f%%' % (t.upper(), per_tf[t] * 100) for t in W if t in per_tf) +
+                    ' → weighted score %+.0f%%.' % (score * 100))
+    # Structure
+    sup = hi.get('support') if hi else None
+    res = hi.get('resistance') if hi else None
+    if d1 and d1.get('trendBias') != 'flat':
+        trend_txt = '1D trend is %s' % ('up' if d1['trendBias'] == 'up' else 'down')
+    else:
+        trend_txt = '1D trend is flat/range-bound'
+    pos = ''
+    if sup and res and res > sup and last:
+        pct = (last - sup) / (res - sup) * 100
+        pos = ' Price sits %.0f%% of the way from support %.2f to resistance %.2f.' % (pct, sup, res)
+    structure = trend_txt + '; 1H structure %s.' % tr(h1) + pos
+    if d1 and d1.get('sma200') and last:
+        structure += ' Price is %s the 1D SMA200 (%.2f).' % ('above' if last > d1['sma200'] else 'below', d1['sma200'])
+    # Setup
+    counter = [t for t in ('15m', '5m') if t in per_tf and per_tf[t] * side < 0]
+    setup = 'No clean setup — timeframes conflict; stand aside until 1D/1H agree.'
+    plan = None
+    if direction != 'NO TRADE' and ref and last:
+        atr = ref['atr']
+        pullback = bool(counter)
+        vw = (m15 or ref).get('vwap')
+        if pullback:
+            setup = ('Trend pullback: higher timeframes are %s but %s lower-TF momentum is against it — wait for the '
+                     'pullback to hold and turn back with the trend before entering.' % (direction.lower(), '/'.join(counter)))
+            entry = (m15 or ref).get('support') if side == 1 else (m15 or ref).get('resistance')
+            if vw and ((side == 1 and vw < last) or (side == -1 and vw > last)):
+                entry = vw if entry is None else (max(entry, vw) if side == 1 else min(entry, vw))
+            entry = entry or last
+            entry_type = 'LIMIT / on confirmation near %.2f' % entry
+        else:
+            setup = 'Trend continuation: all key timeframes agree — enter with the trend at market, stop beyond the last swing.'
+            entry, entry_type = last, 'MARKET at current price'
+        # stop: beyond nearest swing level on the 15m (fall back 1H), padded 0.25 ATR, clamped 0.75–2.5 ATR
+        swing = None
+        for r in (m15, h1, ref):
+            if r and r.get('support' if side == 1 else 'resistance'):
+                lvl = r['support' if side == 1 else 'resistance']
+                if (side == 1 and lvl < entry) or (side == -1 and lvl > entry):
+                    swing = lvl; break
+        dist = abs(entry - swing) + 0.25 * atr if swing else 1.5 * atr
+        dist = max(0.75 * atr, min(2.5 * atr, dist))
+        sl = entry - side * dist
+        tp1, tp2 = entry + side * 1.5 * dist, entry + side * 3.0 * dist
+        tgt = res if side == 1 else sup
+        note = ''
+        if tgt and ((side == 1 and tgt < tp1) or (side == -1 and tgt > tp1)):
+            note = ' Caution: nearest %s %.2f is inside TP1 — expect resistance there; consider booking partial early.' % (
+                'resistance' if side == 1 else 'support', tgt)
+        comments.append('Risk is sized from ATR(%s)=%.2f: stop distance %.2f, reward 1.5R / 3R.%s' % (
+            '15m' if ref is m15 else '1H', atr, dist, note))
+        plan = {'action': direction, 'entryType': entry_type, 'entry': round(entry, 2), 'sl': round(sl, 2),
+                'tp1': round(tp1, 2), 'tp2': round(tp2, 2), 'risk': round(dist, 2), 'rr1': 1.5, 'rr2': 3.0}
+    elif direction == 'NO TRADE':
+        comments.append('Weighted alignment %+.0f%% is inside the ±30%% dead zone — no edge on either side.' % (score * 100))
+    if direction != 'NO TRADE' and m5 and m5.get('orderFlow') and 'balanced' not in m5['orderFlow']:
+        with_trend = (side == 1) == ('buyers' in m5['orderFlow'])
+        comments.append('5m order flow: %s — %s.' % (m5['orderFlow'], 'supports the trade' if with_trend else 'against the trade, size down'))
+    if d1 and d1.get('rsi') is not None and direction != 'NO TRADE':
+        if (side == 1 and d1['rsi'] > 70) or (side == -1 and d1['rsi'] < 30):
+            comments.append('1D RSI %.1f is stretched in the trade direction — higher reversal risk.' % d1['rsi'])
+    return {'direction': direction, 'strength': strength, 'structure': structure, 'setup': setup,
+            'plan': plan, 'comments': comments,
+            'disclaimer': 'Rule-based read from TradingView data, for education only — not financial advice. Always confirm before trading.'}
+
 @app.route('/api/dashboard/analyse', methods=['GET'])
 @login_required
 def dashboard_analyse():
@@ -4769,7 +4897,7 @@ def dashboard_analyse():
     entry, side = _dash_entry_side(out)
     fundamentals = _dash_fundamentals(tv_symbol)
     return jsonify({'success': True, 'symbol': symbol, 'tvSymbol': tv_symbol, 'entry': entry, 'side': side,
-                    'fundamentals': fundamentals, 'timeframes': out})
+                    'fundamentals': fundamentals, 'timeframes': out, 'dsse': _dash_dsse(out)})
 
 # --- Stocks Investing tab: pick a category (Momentum / Positional F&O /
 # Intraday F&O), rank the universe with the existing _tg_scan logic (same
@@ -22692,6 +22820,31 @@ HTML_PAGE = r"""<!DOCTYPE html>
         '<div class="mv-sum-box"><div class="mv-lbl">FUND. SCORE</div><b class="' + scoreClass(fundScore) + '">' +
           (fundScore != null ? fundScore : 'N/A') + '</b></div>';
     }
+    function renderDsse(x) {
+      if (!x) return '';
+      var col = x.direction === 'LONG' ? '#1a7f4b' : (x.direction === 'SHORT' ? '#c0392b' : '#8a8474');
+      var h = '<div style="margin-top:14px;padding-top:12px;border-top:1px solid #e6e1d6;white-space:normal">' +
+        '<div class="mv-lbl" style="margin-bottom:8px">DSSE — DIRECTION · STRUCTURE · SETUP · ENTRY</div>' +
+        '<div style="font-size:13px;line-height:1.5;margin-bottom:6px"><b>Direction:</b> <b style="color:' + col + '">' + esc(x.direction) +
+          '</b> <span style="color:#8a8474">(conviction ' + x.strength + '%)</span></div>' +
+        '<div style="font-size:13px;line-height:1.5;margin-bottom:6px"><b>Structure:</b> ' + esc(x.structure) + '</div>' +
+        '<div style="font-size:13px;line-height:1.5;margin-bottom:8px"><b>Setup:</b> ' + esc(x.setup) + '</div>';
+      if (x.plan) {
+        var p = x.plan;
+        h += '<div style="font-size:13px;margin-bottom:4px"><b>Entry:</b> go <b style="color:' + col + '">' + esc(p.action) + '</b> — ' + esc(p.entryType) + '</div>' +
+          '<div class="mv-sum-row" style="margin:6px 0 8px;grid-template-columns:repeat(auto-fit,minmax(110px,1fr))">' +
+          '<div class="mv-sum-box"><div class="mv-lbl">ENTRY</div><b>' + fmt(p.entry) + '</b></div>' +
+          '<div class="mv-sum-box short"><div class="mv-lbl">STOP LOSS</div><b>' + fmt(p.sl) + '</b></div>' +
+          '<div class="mv-sum-box buy"><div class="mv-lbl">TP1 (1.5R)</div><b>' + fmt(p.tp1) + '</b></div>' +
+          '<div class="mv-sum-box buy"><div class="mv-lbl">TP2 (3R)</div><b>' + fmt(p.tp2) + '</b></div></div>';
+      } else {
+        h += '<div style="font-size:13px;margin-bottom:6px"><b>Entry:</b> none — stay out for now.</div>';
+      }
+      h += '<ul style="margin:6px 0 6px 18px;padding:0;font-size:12px;color:#5b5648;line-height:1.5">' +
+        (x.comments || []).map(function(c) { return '<li>' + esc(c) + '</li>'; }).join('') + '</ul>' +
+        '<div style="font-size:11px;color:#8a8474">' + esc(x.disclaimer) + '</div></div>';
+      return h;
+    }
     var STD_IDS = { result: 'mvAnalysisResult', title: 'mvAnalysisTitle', summary: 'mvAnalysisSummary', body: 'mvAnalysisBody' };
     var SYM_IDS = { result: 'mvSymbolResult', title: 'mvSymbolTitle', summary: 'mvSymbolSummary', body: 'mvSymbolBody' };
     function runAnalysis(symbol, btn, ids, free) {
@@ -22713,10 +22866,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
         renderSummary(d, ids);
         var html = '<table class="mv-tf-table"><thead><tr><th>TF</th><th>Bias</th><th>Support</th><th>Resistance</th>' +
                    '<th>SuperTrend</th><th>EMA 5/13</th><th>RSI</th><th>ADX</th><th>SMA50</th><th>SMA200</th>' +
-                   '<th>Tech. score</th><th>Order flow</th></tr></thead><tbody>';
+                   '<th>Tech. score</th><th>Order flow</th><th>VWAP</th></tr></thead><tbody>';
         TF_ORDER.forEach(function(tf) {
           var r = d.timeframes[tf];
-          if (!r) { html += '<tr><td><b>' + TF_LABEL[tf] + '</b></td><td colspan="11" style="color:#8a8474">no data</td></tr>'; return; }
+          if (!r) { html += '<tr><td><b>' + TF_LABEL[tf] + '</b></td><td colspan="12" style="color:#8a8474">no data</td></tr>'; return; }
           var st = r.superTrend ? (r.superTrend.direction + ' (' + fmt(r.superTrend.value) + ')') : '—';
           var ec = r.emaCross ? (r.emaCross.state + (r.emaCross.crossedBarsAgo != null ? ' · crossed ' + r.emaCross.crossedBarsAgo + ' bars ago' : '')) : '—';
           html += '<tr><td><b>' + TF_LABEL[tf] + '</b></td>' +
@@ -22730,9 +22883,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
                   '<td>' + (r.sma50 != null ? fmt(r.sma50) : '—') + '</td>' +
                   '<td>' + (r.sma200 != null ? fmt(r.sma200) : '—') + '</td>' +
                   '<td class="' + scoreClass(r.technicalScore) + '">' + (r.technicalScore != null ? r.technicalScore : '—') + '</td>' +
-                  '<td class="' + biasClass(r.orderFlow) + '">' + esc(r.orderFlow) + ' (' + r.volDeltaPct + '%)</td></tr>';
+                  '<td class="' + biasClass(r.orderFlow) + '">' + esc(r.orderFlow) + ' (' + r.volDeltaPct + '%)</td>' +
+                  '<td class="' + (r.vwap != null ? (r.lastPrice > r.vwap ? 'mv-bias-bull' : 'mv-bias-bear') : '') + '">' + (r.vwap != null ? fmt(r.vwap) : '—') + '</td></tr>';
         });
         html += '</tbody></table>';
+        html += renderDsse(d.dsse);
         body.innerHTML = html;
       }).catch(function() {
         if (btn) btn.disabled = false;
