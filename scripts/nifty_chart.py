@@ -4540,6 +4540,37 @@ def _dash_fundamentals(tv_symbol):
     _DASH_FUND_CACHE[tv_symbol] = {'ts': now, 'data': data}
     return data
 
+def _dash_local_adx(candles, period=14):
+    """Wilder ADX + (+DI, -DI) from candles, for instruments the TradingView
+    scanner has no intraday indicators for. Returns (adx, plus_di, minus_di) or None."""
+    n = len(candles)
+    if n < period * 2 + 1:
+        return None
+    tr, pdm, mdm = [], [], []
+    for i in range(1, n):
+        h, l, pc = candles[i]['high'], candles[i]['low'], candles[i-1]['close']
+        up, dn = h - candles[i-1]['high'], candles[i-1]['low'] - l
+        tr.append(max(h - l, abs(h - pc), abs(l - pc)))
+        pdm.append(up if (up > dn and up > 0) else 0.0)
+        mdm.append(dn if (dn > up and dn > 0) else 0.0)
+    atr, p, m = sum(tr[:period]), sum(pdm[:period]), sum(mdm[:period])
+    dxs, pdi, mdi = [], 0.0, 0.0
+    for i in range(period, len(tr) + 1):
+        if i > period:
+            atr = atr - atr / period + tr[i-1]
+            p = p - p / period + pdm[i-1]
+            m = m - m / period + mdm[i-1]
+        if atr <= 0:
+            continue
+        pdi, mdi = 100 * p / atr, 100 * m / atr
+        dxs.append(100 * abs(pdi - mdi) / (pdi + mdi) if (pdi + mdi) else 0.0)
+    if len(dxs) < period:
+        return None
+    adx = sum(dxs[:period]) / period
+    for d in dxs[period:]:
+        adx = (adx * (period - 1) + d) / period
+    return adx, pdi, mdi
+
 _DASH_TF_ANALYSIS_CACHE = {}   # {(tv_symbol, interval): {'ts': float, 'data': {...}}}
 _DASH_TF_ANALYSIS_TTL = 60
 
@@ -4624,6 +4655,33 @@ def _dash_tf_analysis(tv_symbol, interval):
         rsi, adx, sma50, sma200 = ta.get('rsi'), ta.get('adx'), ta.get('sma50'), ta.get('sma200')
         if ta.get('ratingScore') is not None:
             technical_score = round((ta['ratingScore'] + 1) / 2 * 100)
+
+    # Scanner has no intraday data for some instruments (e.g. oil futures): compute
+    # RSI/ADX/SMA50/SMA200 from the candles; if no TV rating, derive a 0-100 score
+    # from the share of bullish signals (a local approximation, not TV's rating).
+    full_closes = [c['close'] for c in candles]
+    local_used = False
+    if rsi is None and len(candles) > 15:
+        try: rsi = round(compute_rsi(candles, 14)[-1]['value'], 2); local_used = True
+        except Exception: pass
+    la = _dash_local_adx(candles) if adx is None else None
+    if la:
+        adx = round(la[0], 2); local_used = True
+    if sma50 is None and len(full_closes) >= 50:
+        sma50 = round(sum(full_closes[-50:]) / 50, 2); local_used = True
+    if sma200 is None and len(full_closes) >= 200:
+        sma200 = round(sum(full_closes[-200:]) / 200, 2); local_used = True
+    if technical_score is None and local_used:
+        votes = []
+        if sma50 is not None:  votes.append(last > sma50)
+        if sma200 is not None: votes.append(last > sma200)
+        if sma50 is not None and sma200 is not None: votes.append(sma50 > sma200)
+        if rsi is not None:    votes.append(rsi > 50)
+        if super_trend:        votes.append(super_trend['direction'] == 'bullish')
+        if ema_cross:          votes.append(ema_cross['state'] == 'bullish')
+        if la:                 votes.append(la[1] > la[2])
+        if votes:
+            technical_score = round(sum(votes) / len(votes) * 100)
 
     data = {
         'lastPrice': round(last, 2), 'sma20': round(sma20, 2), 'trendBias': trend,
