@@ -2117,16 +2117,25 @@ def _tv_fetch_ta(tv_symbol, interval):
         return ent['data']
     suffix = '' if interval in ('', '1D') else '|' + interval
     cols = [c + suffix for c in _TV_COLS]
-    body = __import__('json').dumps({'symbols': {'tickers': [tv_symbol], 'query': {'types': []}},
+    # TVC spot oil isn't in TradingView's scanner; use the front-month futures as the
+    # indicator proxy (candles/S-R/SuperTrend still come from the spot symbol).
+    scan_sym = {'TVC:USOIL': 'NYMEX:CL1!', 'TVC:UKOIL': 'ICEEUR:BRN1!'}.get(tv_symbol.upper(), tv_symbol)
+    body = __import__('json').dumps({'symbols': {'tickers': [scan_sym], 'query': {'types': []}},
                                      'columns': cols}).encode('utf-8')
-    url = 'https://scanner.tradingview.com/' + _tv_screener_for(tv_symbol) + '/scan'
     try:
         import urllib.request as _ur, json as _j
-        req = _ur.Request(url, data=body, method='POST',
-                          headers={'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0'})
-        with _ur.urlopen(req, timeout=10) as resp:
-            data = _j.loads(resp.read().decode('utf-8'))
-        rows = data.get('data') or []
+        rows = []
+        primary = _tv_screener_for(scan_sym)
+        # Some instruments (e.g. OANDA:XAUUSD gold CFD) aren't in their exchange-prefix
+        # screener; the 'global' screener covers them, so fall back to it on empty.
+        for scr in ([primary] if primary == 'global' else [primary, 'global']):
+            req = _ur.Request('https://scanner.tradingview.com/' + scr + '/scan', data=body, method='POST',
+                              headers={'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0'})
+            with _ur.urlopen(req, timeout=10) as resp:
+                data = _j.loads(resp.read().decode('utf-8'))
+            rows = data.get('data') or []
+            if rows:
+                break
         if not rows:
             _TV_TA_CACHE[key] = {'ts': now, 'data': None}; return None
         m = dict(zip(_TV_COLS, rows[0].get('d') or []))
