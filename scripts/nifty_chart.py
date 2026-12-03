@@ -4667,10 +4667,36 @@ def _dash_entry_side(out):
 @login_required
 def dashboard_analyse():
     symbol = (request.args.get('symbol') or '').strip().upper()
-    tv_symbol = _dash_analysis_universe().get(symbol)
-    if not tv_symbol:
-        return jsonify({'success': False, 'error': 'Unknown symbol'}), 400
-    out = {tf: _dash_tf_analysis(tv_symbol, tf) for tf in _DASH_ANALYSIS_TF}
+    free = request.args.get('free') == '1'   # Symbol tab: any ticker, not just the fixed universe
+    if free:
+        import re as _re
+        if not _re.fullmatch(r'[A-Z0-9&_\-\.!:]{1,30}', symbol):
+            return jsonify({'success': False, 'error': 'Invalid symbol'}), 400
+        if symbol.endswith('.NS'): symbol = symbol[:-3]
+        elif symbol.endswith('.BO'): symbol = 'BSE:' + symbol[:-3]
+        known = _dash_analysis_universe().get(symbol)
+        if known:
+            candidates = [known]
+        elif ':' in symbol:
+            candidates = [symbol]
+        else:
+            candidates = ['NSE:' + symbol, 'BSE:' + symbol]
+        tv_symbol = None
+        for cand in candidates:        # first exchange that actually has daily candles
+            if _dash_tf_analysis(cand, '1d'):
+                tv_symbol = cand
+                break
+        if not tv_symbol:
+            return jsonify({'success': False, 'error': 'No TradingView data found for ' + symbol +
+                            ' (try EXCHANGE:SYMBOL, e.g. NSE:RELIANCE)'}), 404
+    else:
+        tv_symbol = _dash_analysis_universe().get(symbol)
+        if not tv_symbol:
+            return jsonify({'success': False, 'error': 'Unknown symbol'}), 400
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+    with _TPE(max_workers=len(_DASH_ANALYSIS_TF)) as _ex:
+        _futs = {tf: _ex.submit(_dash_tf_analysis, tv_symbol, tf) for tf in _DASH_ANALYSIS_TF}
+        out = {tf: f.result() for tf, f in _futs.items()}
     if not any(out.values()):
         return jsonify({'success': False, 'error': 'No TradingView data available for ' + symbol + ' right now'}), 502
     entry, side = _dash_entry_side(out)
@@ -22322,6 +22348,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <button class="mv-tab-btn" id="mvTabBtnInvesting" type="button">Stocks Investing</button>
       <button class="mv-tab-btn" id="mvTabBtnMF" type="button">Mutual Funds</button>
       <button class="mv-tab-btn" id="mvTabBtnETF" type="button">ETF</button>
+      <button class="mv-tab-btn" id="mvTabBtnSymbol" type="button">Symbol</button>
     </div>
 
     <div id="mvTabMarkets">
@@ -22379,6 +22406,22 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div class="mv-chain-sub">1D · 1H · 30m · 15m · 5m — Support/Resistance, SuperTrend(10,3), EMA 5/13 cross, RSI, ADX, SMA50/200, order flow</div>
         <div class="mv-sum-row" id="mvAnalysisSummary" style="margin-top:8px"></div>
         <div class="mv-tf-table-wrap" id="mvAnalysisBody"><div class="mv-unavail">Pick a symbol and click Analyse.</div></div>
+      </div>
+    </div>
+
+    <div id="mvTabSymbol" style="display:none">
+      <div class="mv-card">
+        <div class="mv-lbl" style="margin-bottom:8px">ANY SYMBOL</div>
+        <div style="display:flex;gap:8px">
+          <input class="mv-search" id="mvSymbolInput" type="text" placeholder="e.g. RELIANCE, TCS, NSE:INFY, BSE:500325" autocomplete="off" style="margin:0;flex:1">
+          <button class="mv-analyse-btn" id="mvSymbolGo" type="button">Analyse</button>
+        </div>
+      </div>
+      <div class="mv-card" id="mvSymbolResult" style="display:none">
+        <div class="mv-chain-title" id="mvSymbolTitle">—</div>
+        <div class="mv-chain-sub">1D · 1H · 30m · 15m · 5m — Support/Resistance, SuperTrend(10,3), EMA 5/13 cross, RSI, ADX, SMA50/200, order flow</div>
+        <div class="mv-sum-row" id="mvSymbolSummary" style="margin-top:8px"></div>
+        <div class="mv-tf-table-wrap" id="mvSymbolBody"></div>
       </div>
     </div>
 
@@ -22516,10 +22559,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
   (function() {
     var tabBtns = { markets: document.getElementById('mvTabBtnMarkets'), analysis: document.getElementById('mvTabBtnAnalysis'),
                     investing: document.getElementById('mvTabBtnInvesting'), mf: document.getElementById('mvTabBtnMF'),
-                    etf: document.getElementById('mvTabBtnETF') };
+                    etf: document.getElementById('mvTabBtnETF'), symbol: document.getElementById('mvTabBtnSymbol') };
     var tabPanels = { markets: document.getElementById('mvTabMarkets'), analysis: document.getElementById('mvTabAnalysis'),
                       investing: document.getElementById('mvTabInvesting'), mf: document.getElementById('mvTabMF'),
-                      etf: document.getElementById('mvTabETF') };
+                      etf: document.getElementById('mvTabETF'), symbol: document.getElementById('mvTabSymbol') };
     if (!tabBtns.analysis || !tabPanels.analysis) return;
     function showTab(name) {
       Object.keys(tabPanels).forEach(function(k) {
@@ -22533,6 +22576,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     if (tabBtns.investing) tabBtns.investing.addEventListener('click', function() { showTab('investing'); });
     if (tabBtns.mf) tabBtns.mf.addEventListener('click', function() { showTab('mf'); });
     if (tabBtns.etf) tabBtns.etf.addEventListener('click', function() { showTab('etf'); });
+    if (tabBtns.symbol) tabBtns.symbol.addEventListener('click', function() { showTab('symbol'); });
 
     var univLoaded = false, univRows = [];
     function loadUniverse() {
@@ -22572,8 +22616,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
       if (score == null) return 'mv-bias-flat';
       return score >= 60 ? 'mv-bias-bull' : (score <= 40 ? 'mv-bias-bear' : 'mv-bias-flat');
     }
-    function renderSummary(d) {
-      var el = document.getElementById('mvAnalysisSummary');
+    function renderSummary(d, ids) {
+      var el = document.getElementById(ids.summary);
       var fundScore = d.fundamentals ? d.fundamentals.score : null;
       el.innerHTML =
         '<div class="mv-sum-box"><div class="mv-lbl">ENTRY (LTP)</div><b>' + (d.entry != null ? fmt(d.entry) : '—') + '</b></div>' +
@@ -22581,21 +22625,25 @@ HTML_PAGE = r"""<!DOCTYPE html>
         '<div class="mv-sum-box"><div class="mv-lbl">FUND. SCORE</div><b class="' + scoreClass(fundScore) + '">' +
           (fundScore != null ? fundScore : 'N/A') + '</b></div>';
     }
-    function runAnalysis(symbol, btn) {
-      var resultCard = document.getElementById('mvAnalysisResult');
-      var title = document.getElementById('mvAnalysisTitle');
-      var summary = document.getElementById('mvAnalysisSummary');
-      var body = document.getElementById('mvAnalysisBody');
+    var STD_IDS = { result: 'mvAnalysisResult', title: 'mvAnalysisTitle', summary: 'mvAnalysisSummary', body: 'mvAnalysisBody' };
+    var SYM_IDS = { result: 'mvSymbolResult', title: 'mvSymbolTitle', summary: 'mvSymbolSummary', body: 'mvSymbolBody' };
+    function runAnalysis(symbol, btn, ids, free) {
+      ids = ids || STD_IDS;
+      var resultCard = document.getElementById(ids.result);
+      var title = document.getElementById(ids.title);
+      var summary = document.getElementById(ids.summary);
+      var body = document.getElementById(ids.body);
       resultCard.style.display = '';
       title.textContent = symbol;
       summary.innerHTML = '';
       body.innerHTML = '<div class="mv-unavail">Analysing…</div>';
       resultCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       if (btn) btn.disabled = true;
-      fetch('/api/dashboard/analyse?symbol=' + encodeURIComponent(symbol)).then(function(r) { return r.json(); }).then(function(d) {
+      fetch('/api/dashboard/analyse?symbol=' + encodeURIComponent(symbol) + (free ? '&free=1' : '')).then(function(r) { return r.json(); }).then(function(d) {
         if (btn) btn.disabled = false;
         if (!d || !d.success) { body.innerHTML = '<div class="mv-unavail">' + esc((d && d.error) || 'Analysis failed') + '</div>'; return; }
-        renderSummary(d);
+        if (free && d.tvSymbol) title.textContent = d.tvSymbol;
+        renderSummary(d, ids);
         var html = '<table class="mv-tf-table"><thead><tr><th>TF</th><th>Bias</th><th>Support</th><th>Resistance</th>' +
                    '<th>SuperTrend</th><th>EMA 5/13</th><th>RSI</th><th>ADX</th><th>SMA50</th><th>SMA200</th>' +
                    '<th>Tech. score</th><th>Order flow</th></tr></thead><tbody>';
@@ -22623,6 +22671,17 @@ HTML_PAGE = r"""<!DOCTYPE html>
         if (btn) btn.disabled = false;
         body.innerHTML = '<div class="mv-unavail">Network error.</div>';
       });
+    }
+
+    // ---- Symbol tab: free-text ticker -> same multi-timeframe read ----
+    var symInput = document.getElementById('mvSymbolInput'), symGo = document.getElementById('mvSymbolGo');
+    function runSymbol() {
+      var s = symInput.value.trim().toUpperCase();
+      if (s) runAnalysis(s, symGo, SYM_IDS, true);
+    }
+    if (symGo && symInput) {
+      symGo.addEventListener('click', runSymbol);
+      symInput.addEventListener('keydown', function(e) { if (e.key === 'Enter') runSymbol(); });
     }
 
     // ---- Stocks Investing tab: pick a category, Analyse screens the top 10
