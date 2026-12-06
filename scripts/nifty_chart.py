@@ -4540,6 +4540,49 @@ def _dash_fundamentals(tv_symbol):
     _DASH_FUND_CACHE[tv_symbol] = {'ts': now, 'data': data}
     return data
 
+_DASH_MCX_FRONT_CACHE = {}   # {root: (ts, tradingsymbol|None)}
+
+def _dash_mcx_front_symbol(root):
+    """Front-month MCX futures tradingsymbol (e.g. GOLDTEN26DECFUT) from Kite's
+    public instrument dump."""
+    root = (root or '').upper()
+    now = _zd_time.time()
+    ent = _DASH_MCX_FRONT_CACHE.get(root)
+    if ent and now - ent[0] < 6 * 3600:
+        return ent[1]
+    best = None
+    today = datetime.now().strftime('%Y-%m-%d')
+    try:
+        for r in _load_kite_all_instruments():
+            if r['exchange'] == 'MCX' and r['type'] == 'FUT' and r['name'].upper() == root and r['expiry'] >= today:
+                if best is None or r['expiry'] < best[0]:
+                    best = (r['expiry'], r['symbol'])
+    except Exception:
+        best = None
+    sym = best[1] if best else None
+    _DASH_MCX_FRONT_CACHE[root] = (now, sym)
+    return sym
+
+def _dash_fetch_candles(interval, tv_symbol):
+    """OHLCV for the dashboard. TradingView's anonymous feed refuses MCX
+    ('permission denied: mcx_free'), so MCX continuous symbols (MCX:GOLDTEN1!) are
+    served from the connected Zerodha/Kite historical API using the front-month
+    contract. Everything else comes from TradingView as before."""
+    if tv_symbol.upper().startswith('MCX:'):
+        if not _dash_active_kite_session():
+            return []
+        root = tv_symbol.split(':', 1)[1].upper()
+        root = root[:-2] if root[-2:] in ('1!', '2!') else root
+        ks = _dash_mcx_front_symbol(root)
+        if not ks:
+            return []
+        try:
+            return fetch_kite_data(interval, ks) or []
+        except Exception:
+            return []
+    return fetch_tradingview_data(interval, tv_symbol)
+
+
 def _dash_local_adx(candles, period=14):
     """Wilder ADX + (+DI, -DI) from candles, for instruments the TradingView
     scanner has no intraday indicators for. Returns (adx, plus_di, minus_di) or None."""
@@ -4587,7 +4630,7 @@ def _dash_tf_analysis(tv_symbol, interval):
     if cached and (now - cached['ts']) < _DASH_TF_ANALYSIS_TTL:
         return cached['data']
     try:
-        candles = fetch_tradingview_data(interval, tv_symbol)
+        candles = _dash_fetch_candles(interval, tv_symbol)
     except Exception:
         candles = None
     if not candles or len(candles) < 30:
@@ -4754,6 +4797,62 @@ def _dash_entry_side(out):
         side = 'SHORT'
     return entry, side
 
+_DASH_SYMSEARCH_CACHE = {}   # {query: (ts, results)}
+_DASH_SEARCH_EX_ORDER = {'NSE': 0, 'MCX': 1, 'BSE': 2, 'NSE_DLY': 9}
+
+def _dash_symbol_search(q, limit=12):
+    """TradingView's public symbol search (server-side; only the typed text is sent).
+    Returns [{'tv': 'MCX:GOLDTEN1!', 'symbol', 'description', 'exchange', 'type'}] —
+    futures resolve to their front-month continuous contract ('1!') so candles exist."""
+    import urllib.request as _ur, urllib.parse as _up, json as _j, re as _re
+    q = (q or '').strip()
+    if len(q) < 2 or len(q) > 30 or not _re.fullmatch(r'[A-Za-z0-9&_\-\.!: ]+', q):
+        return []
+    key = q.upper()
+    now = _zd_time.time()
+    ent = _DASH_SYMSEARCH_CACHE.get(key)
+    if ent and now - ent[0] < 600:
+        return ent[1]
+    text, exch = q, ''
+    if ':' in q:
+        exch, text = [x.strip() for x in q.split(':', 1)]
+        if not text:
+            return []
+    def _call(exchange):
+        url = 'https://symbol-search.tradingview.com/symbol_search/?text=' + _up.quote(text) + \
+              '&exchange=' + _up.quote(exchange) + '&hl=0&lang=en&domain=production'
+        req = _ur.Request(url, headers={'Origin': 'https://www.tradingview.com', 'User-Agent': 'Mozilla/5.0'})
+        with _ur.urlopen(req, timeout=8) as resp:
+            return _j.loads(resp.read().decode('utf-8')) or []
+    rows = []
+    for ex in ([exch.upper()] if exch else ['MCX', '']):   # MCX first so commodities aren't buried
+        try:
+            rows += _call(ex)
+        except Exception:
+            pass
+    out, seen = [], set()
+    for r in rows:
+        ex, sym, typ = (r.get('exchange') or ''), (r.get('symbol') or ''), (r.get('type') or '')
+        if not ex or not sym:
+            continue
+        if typ == 'futures':
+            cont = next((c['symbol'] for c in (r.get('contracts') or []) if str(c.get('symbol', '')).endswith('1!')), None)
+            sym = cont or sym
+        tv = ex + ':' + sym
+        if tv in seen:
+            continue
+        seen.add(tv)
+        out.append({'tv': tv, 'symbol': sym, 'description': r.get('description') or '', 'exchange': ex, 'type': typ})
+    out.sort(key=lambda x: (_DASH_SEARCH_EX_ORDER.get(x['exchange'], 5), x['symbol'] != text.upper()))
+    out = out[:limit]
+    _DASH_SYMSEARCH_CACHE[key] = (now, out)
+    return out
+
+@app.route('/api/dashboard/symsearch', methods=['GET'])
+@login_required
+def dashboard_symsearch():
+    return jsonify({'success': True, 'results': _dash_symbol_search(request.args.get('q'))})
+
 def _dash_dsse(out, force_dir=None):
     """Deterministic Direction / Structure / Setup / Entry plan from the multi-timeframe
     read (no Claude call). Direction = weighted vote of bias + SuperTrend + EMA 5/13
@@ -4876,13 +4975,23 @@ def dashboard_analyse():
             candidates = [known]
         elif ':' in symbol:
             candidates = [symbol]
+            if symbol.startswith('MCX:') and not symbol.endswith('!'):
+                candidates = [symbol + '1!', symbol]     # MCX roots only trade as contracts; 1! = front month
         else:
-            candidates = ['NSE:' + symbol, 'BSE:' + symbol]
+            candidates = ['NSE:' + symbol, 'BSE:' + symbol, 'MCX:' + symbol + '1!']
         tv_symbol = None
         for cand in candidates:        # first exchange that actually has daily candles
             if _dash_tf_analysis(cand, '1d'):
                 tv_symbol = cand
                 break
+        if not tv_symbol and ':' not in symbol:      # last resort: TradingView symbol search
+            for hit in _dash_symbol_search(symbol, 3):
+                if _dash_tf_analysis(hit['tv'], '1d'):
+                    tv_symbol = hit['tv']
+                    break
+        if not tv_symbol and any(c.startswith('MCX:') for c in candidates) and not _dash_active_kite_session():
+            return jsonify({'success': False, 'error': 'MCX candles need a connected Zerodha (Kite) session — TradingView blocks MCX data '
+                            'for anonymous clients. Connect Zerodha (Automation menu) and try again.'}), 404
         if not tv_symbol:
             return jsonify({'success': False, 'error': 'No TradingView data found for ' + symbol +
                             ' (try EXCHANGE:SYMBOL, e.g. NSE:RELIANCE)'}), 404
@@ -4911,7 +5020,7 @@ def _dash_candles(tv_symbol, interval):
     if ent and now - ent[0] < 60:
         return ent[1]
     try:
-        c = fetch_tradingview_data(interval, tv_symbol)
+        c = _dash_fetch_candles(interval, tv_symbol)
     except Exception:
         c = None
     c = c or []
@@ -13723,7 +13832,7 @@ def fetch_tradingview_data(interval_key, symbol_key="NIFTY50"):
             try:
                 result = ws.recv()
                 raw_data += result
-                if "series_completed" in result:
+                if "series_completed" in result or "symbol_error" in result or "series_error" in result:
                     break
             except Exception:
                 break
@@ -23036,8 +23145,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div id="mvTabSymbol" style="display:none">
       <div class="mv-card">
         <div class="mv-lbl" style="margin-bottom:8px">ANY SYMBOL</div>
-        <div style="display:flex;gap:8px">
-          <input class="mv-search" id="mvSymbolInput" type="text" placeholder="e.g. RELIANCE, TCS, NSE:INFY, BSE:500325" autocomplete="off" style="margin:0;flex:1">
+        <div style="display:flex;gap:8px;position:relative">
+          <input class="mv-search" id="mvSymbolInput" type="text" placeholder="e.g. RELIANCE, GOLDTEN, MCX:CRUDEOIL, NSE:INFY" autocomplete="off" style="margin:0;flex:1">
+          <div id="mvSymbolSuggest" style="display:none;position:absolute;left:0;right:90px;top:100%;z-index:20;margin-top:4px;background:#fff;border:1px solid #e6e1d6;border-radius:8px;box-shadow:0 4px 14px rgba(0,0,0,.12);max-height:280px;overflow-y:auto"></div>
           <button class="mv-analyse-btn" id="mvSymbolGo" type="button">Analyse</button>
         </div>
       </div>
@@ -23434,9 +23544,38 @@ HTML_PAGE = r"""<!DOCTYPE html>
       var s = symInput.value.trim().toUpperCase();
       if (s) runAnalysis(s, symGo, SYM_IDS, true);
     }
+    var sugEl = document.getElementById('mvSymbolSuggest'), sugTimer = null, sugSeq = 0;
+    function hideSug() { if (sugEl) sugEl.style.display = 'none'; }
+    function showSug(list) {
+      if (!list.length) { hideSug(); return; }
+      sugEl.innerHTML = list.map(function(x, i) {
+        return '<div class="mv-sug-item" data-i="' + i + '" style="padding:7px 10px;cursor:pointer;font-size:13px;border-bottom:1px solid #f1eee5">' +
+          '<b>' + esc(x.tv) + '</b> <span style="font-size:10px;color:#8a8474">' + esc(x.exchange) + (x.type ? ' · ' + esc(x.type) : '') + '</span>' +
+          '<div style="font-size:11px;color:#8a8474">' + esc(x.description) + '</div></div>';
+      }).join('');
+      sugEl.style.display = '';
+      Array.prototype.forEach.call(sugEl.querySelectorAll('.mv-sug-item'), function(el) {
+        el.addEventListener('mousedown', function(e) {
+          e.preventDefault();
+          symInput.value = list[+el.dataset.i].tv; hideSug(); runSymbol();
+        });
+      });
+    }
     if (symGo && symInput) {
-      symGo.addEventListener('click', runSymbol);
-      symInput.addEventListener('keydown', function(e) { if (e.key === 'Enter') runSymbol(); });
+      symGo.addEventListener('click', function() { hideSug(); runSymbol(); });
+      symInput.addEventListener('keydown', function(e) { if (e.key === 'Enter') { hideSug(); runSymbol(); } });
+      symInput.addEventListener('blur', function() { setTimeout(hideSug, 150); });
+      symInput.addEventListener('input', function() {
+        var q = symInput.value.trim();
+        clearTimeout(sugTimer);
+        if (q.length < 2) { hideSug(); return; }
+        var seq = ++sugSeq;
+        sugTimer = setTimeout(function() {
+          fetch('/api/dashboard/symsearch?q=' + encodeURIComponent(q)).then(function(r) { return r.json(); }).then(function(d) {
+            if (seq === sugSeq && d && d.success) showSug(d.results || []);
+          }).catch(function() {});
+        }, 250);
+      });
     }
 
     // ---- Stocks Investing tab: pick a category, Analyse screens the top 10
