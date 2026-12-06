@@ -4754,7 +4754,7 @@ def _dash_entry_side(out):
         side = 'SHORT'
     return entry, side
 
-def _dash_dsse(out):
+def _dash_dsse(out, force_dir=None):
     """Deterministic Direction / Structure / Setup / Entry plan from the multi-timeframe
     read (no Claude call). Direction = weighted vote of bias + SuperTrend + EMA 5/13
     (+ VWAP side) across timeframes, higher TFs weigh more. Levels: entry at LTP (or a
@@ -4781,6 +4781,8 @@ def _dash_dsse(out):
         return None
     score = tot / wsum                     # -1 .. +1
     direction = 'LONG' if score >= 0.3 else ('SHORT' if score <= -0.3 else 'NO TRADE')
+    if force_dir in ('LONG', 'SHORT'):
+        direction = force_dir      # Overall analysis supplies its own bias; levels are still built here
     strength = int(round(abs(score) * 100))
     side = 1 if direction == 'LONG' else -1
 
@@ -4854,7 +4856,7 @@ def _dash_dsse(out):
     if d1 and d1.get('rsi') is not None and direction != 'NO TRADE':
         if (side == 1 and d1['rsi'] > 70) or (side == -1 and d1['rsi'] < 30):
             comments.append('1D RSI %.1f is stretched in the trade direction — higher reversal risk.' % d1['rsi'])
-    return {'direction': direction, 'strength': strength, 'structure': structure, 'setup': setup,
+    return {'direction': direction, 'strength': strength, 'score': round(score, 3), 'structure': structure, 'setup': setup,
             'plan': plan, 'comments': comments,
             'disclaimer': 'Rule-based read from TradingView data, for education only — not financial advice. Always confirm before trading.'}
 
@@ -5186,6 +5188,145 @@ def dashboard_predict():
     return jsonify({'success': True, 'tvSymbol': tv, 'rows': rows,
                     'note': 'Statistical next-bar model (walk-forward tested on this symbol\'s own recent candles). '
                             'Markets are not predictable with certainty — treat probabilities and the shown hit-rate, not the headline direction, as the signal.'})
+
+
+# --- Symbol tab: Overall analysis — fuses the multi-timeframe read, DSSE, quant and
+# predictive models into one bias + trade plan + commentary (deterministic, no Claude). ---
+_OVR_PRED_W = {'5m': 0.5, '15m': 1.0, '30m': 1.5, '1h': 2.0, '1d': 3.0}
+_OVR_REL_W = {'HIGH': 1.0, 'MEDIUM': 0.6, 'LOW': 0.25}
+
+def _dash_overall(tv):
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+    with _TPE(max_workers=len(_DASH_ANALYSIS_TF)) as ex:
+        futs = {tf: ex.submit(_dash_tf_analysis, tv, tf) for tf in _DASH_ANALYSIS_TF}
+        out = {tf: f.result() for tf, f in futs.items()}
+    if not any(out.values()):
+        return None
+    cdl = _dash_candles_all(tv)
+    quant = {tf: _dash_quant_tf(cdl.get(tf)) for tf in _DASH_ANALYSIS_TF}
+    preds = {}
+    for tf, _lbl in _PRED_HORIZONS:
+        try: preds[tf] = _dash_predict_tf(cdl.get(tf))
+        except Exception: preds[tf] = None
+
+    # ---- component scores, each in -1..+1 ----
+    dsse0 = _dash_dsse(out)
+    mtf = dsse0['score'] if dsse0 else 0.0
+
+    qs, qn = 0.0, 0
+    for tf, w in (('1d', 2.0), ('1h', 1.0)):
+        q = quant.get(tf)
+        if q and q.get('slopePct') is not None and q.get('r2') is not None:
+            qs += w * (1 if q['slopePct'] > 0 else -1) * q['r2']; qn += w
+    q1 = quant.get('1d')
+    contrarian = ''
+    if qn:
+        qs /= qn
+        if q1 and q1.get('hurst') is not None and q1['hurst'] < 0.45 and abs(q1['z20']) >= 2:
+            qs -= 0.5 * (1 if q1['z20'] > 0 else -1)          # stretched in a mean-reverting regime: fade
+            contrarian = 'Mean-reverting regime with price stretched %.1fσ from its mean — quant score leans against the move.' % abs(q1['z20'])
+    qs = max(-1.0, min(1.0, qs))
+
+    ps, pw = 0.0, 0.0
+    for tf, p in preds.items():
+        if not p: continue
+        w = _OVR_PRED_W[tf] * _OVR_REL_W[p['reliability']]
+        ps += w * (p['probUp'] / 100.0 - 0.5) * 2; pw += w
+    ps = ps / pw if pw else 0.0
+    ps = max(-1.0, min(1.0, ps * 2))                          # a 0.25 P-edge ≈ full-scale
+
+    W = {'mtf': 0.45, 'quant': 0.20, 'pred': 0.35}
+    score = W['mtf'] * mtf + W['quant'] * qs + W['pred'] * ps
+    comp = {'mtf': mtf, 'quant': qs, 'pred': ps}
+    sgn = lambda v: 1 if v > 0.1 else (-1 if v < -0.1 else 0)
+    votes = [sgn(v) for v in comp.values()]
+    agree = max(votes.count(1), votes.count(-1))
+    bias = 'BULLISH' if score >= 0.2 else ('BEARISH' if score <= -0.2 else 'NEUTRAL')
+    side_dir = 'LONG' if bias == 'BULLISH' else ('SHORT' if bias == 'BEARISH' else None)
+    # an all-but-one disagreement or a lone-component call is too weak to trade
+    if side_dir and agree < 2:
+        bias, side_dir = 'NEUTRAL', None
+    conviction = int(round(min(1.0, abs(score) / 0.6) * 100)) if side_dir else int(round(abs(score) / 0.6 * 100))
+
+    # ---- trade plan ----
+    plan = None
+    dsse = None
+    if side_dir:
+        dsse = _dash_dsse(out, force_dir=side_dir)
+        plan = dsse['plan'] if dsse else None
+        if plan and q1 and q1.get('volPct') is not None:
+            mult = 1.25 if q1['volPct'] >= 80 else (0.85 if q1['volPct'] <= 20 else 1.0)
+            if mult != 1.0:
+                sg = 1 if side_dir == 'LONG' else -1
+                r = plan['risk'] * mult
+                plan.update({'risk': round(r, 2), 'sl': round(plan['entry'] - sg * r, 2),
+                             'tp1': round(plan['entry'] + sg * 1.5 * r, 2), 'tp2': round(plan['entry'] + sg * 3.0 * r, 2)})
+                plan['volAdj'] = mult
+
+    # ---- commentary ----
+    last = next((out[t]['lastPrice'] for t in ('5m', '15m', '30m', '1h', '1d') if out.get(t)), None)
+    C = []
+    tfs = [(t, out[t]) for t in _DASH_ANALYSIS_TF if out.get(t)]
+    nb = sum(1 for t, r in tfs if r['superTrend'] and r['superTrend']['direction'] == 'bullish')
+    ns = sum(1 for t, r in tfs if r['superTrend'] and r['superTrend']['direction'] == 'bearish')
+    C.append({'title': 'Verdict', 'text': (
+        '%s bias with %d%% conviction (blended score %+.2f: timeframes %+.2f × 45%%, quant %+.2f × 20%%, predictive %+.2f × 35%%). '
+        '%d of 3 models agree.' % (bias, conviction, score, mtf, qs, ps, agree)) +
+        (' Models disagree too much for a trade — wait for alignment.' if (bias == 'NEUTRAL' and abs(score) >= 0.2) else '')})
+    C.append({'title': 'Multi-timeframe', 'text': (
+        'SuperTrend is bullish on %d and bearish on %d of %d timeframes. ' % (nb, ns, len(tfs)) +
+        ' | '.join('%s %s' % (t.upper(), r['trendBias']) for t, r in tfs) + '. ' +
+        ((dsse0['structure'] + ' ') if dsse0 else '') +
+        ('Weighted trend alignment %+.0f%% (higher timeframes count more).' % (mtf * 100)))})
+    if dsse0:
+        C.append({'title': 'Setup (DSSE)', 'text': dsse0['setup'] + ' ' + ' '.join(dsse0['comments'][1:])})
+    qd = ' '.join(_dash_quant_summary(quant)[:4])
+    C.append({'title': 'Quant', 'text': (qd or 'Not enough history for quant statistics.') + (' ' + contrarian if contrarian else '')})
+    pl = []
+    for tf, lbl in _PRED_HORIZONS:
+        p = preds.get(tf)
+        if p: pl.append('%s: %s (P-up %.0f%%, %s reliability)' % (lbl, p['direction'], p['probUp'], p['reliability'].lower()))
+    nlow = sum(1 for p in preds.values() if p and p['reliability'] == 'LOW')
+    C.append({'title': 'Predictive', 'text': '; '.join(pl) + '. ' + (
+        '%d of %d horizons have no proven statistical edge, so they were down-weighted in the blend.' % (nlow, len([p for p in preds.values() if p])) if nlow else 'All horizons passed the walk-forward reliability check.')})
+    if plan:
+        sup = (out.get('1h') or out.get('1d') or {}).get('support'); res = (out.get('1h') or out.get('1d') or {}).get('resistance')
+        txt = '%s — %s. Stop %.2f (risk %.2f per unit), TP1 %.2f (1.5R), TP2 %.2f (3R). Book part at TP1 and trail the rest.' % (
+            side_dir, plan['entryType'], plan['sl'], plan['risk'], plan['tp1'], plan['tp2'])
+        if plan.get('volAdj'):
+            txt += ' Stop distance scaled ×%.2f because 1D volatility is at the %sth percentile.' % (plan['volAdj'], q1['volPct'])
+        if q1 and q1.get('var95') is not None:
+            txt += ' For sizing: 1-day VaR(95%%) is %.2f%% and the stop is %.2f%% of price.' % (q1['var95'], plan['risk'] / plan['entry'] * 100)
+        C.append({'title': 'Trade plan', 'text': txt})
+        inv = ('a close below %.2f' % plan['sl']) if side_dir == 'LONG' else ('a close above %.2f' % plan['sl'])
+        C.append({'title': 'Invalidation', 'text': 'The bias is wrong on %s; also stand aside if the 1D SuperTrend flips against the trade%s.' % (
+            inv, ((' or price takes out %.2f' % (sup if side_dir == 'LONG' else res)) if (sup if side_dir == 'LONG' else res) else ''))})
+    else:
+        h1 = out.get('1h') or out.get('1d') or {}
+        lv = []
+        if h1.get('resistance'): lv.append('a decisive break and hold above %.2f would turn this bullish' % h1['resistance'])
+        if h1.get('support'):    lv.append('a break below %.2f would turn it bearish' % h1['support'])
+        C.append({'title': 'Trade plan', 'text': 'No trade: the models do not line up. ' + ('; '.join(lv).capitalize() + '.' if lv else '')})
+    C.append({'title': 'Caveat', 'text': 'Rule-based and statistical, built from ~300 bars per timeframe from TradingView; not financial advice. Verify the entry on your own chart and use the stop.'})
+    return {'bias': bias, 'conviction': conviction, 'score': round(score, 3),
+            'components': {k: round(v, 3) for k, v in comp.items()}, 'agree': agree,
+            'plan': plan, 'entryType': plan['entryType'] if plan else None, 'last': last, 'comments': C}
+
+@app.route('/api/dashboard/overall', methods=['GET'])
+@login_required
+def dashboard_overall():
+    import re as _re
+    tv = (request.args.get('tv') or '').strip().upper()
+    if not _re.fullmatch(_DASH_TV_SYM_RE, tv):
+        return jsonify({'success': False, 'error': 'Run Analyse first'}), 400
+    try:
+        r = _dash_overall(tv)
+    except Exception as e:
+        return jsonify({'success': False, 'error': 'Overall analysis failed: ' + str(e)[:200]}), 500
+    if not r:
+        return jsonify({'success': False, 'error': 'No data available for ' + tv}), 502
+    r.update({'success': True, 'tvSymbol': tv})
+    return jsonify(r)
 
 # --- Stocks Investing tab: pick a category (Momentum / Positional F&O /
 # Intraday F&O), rank the universe with the existing _tg_scan logic (same
@@ -22909,9 +23050,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
             <button class="mv-analyse-btn" id="mvQuantBtn" type="button">Quant analysis</button>
             <button class="mv-analyse-btn" id="mvPredBtn" type="button">Predictive analysis</button>
+            <button class="mv-analyse-btn" id="mvOverallBtn" type="button">Overall analysis</button>
           </div>
           <div id="mvQuantOut" style="margin-top:12px"></div>
           <div id="mvPredOut" style="margin-top:12px"></div>
+          <div id="mvOverallOut" style="margin-top:12px"></div>
         </div>
       </div>
     </div>
@@ -23155,7 +23298,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       body.innerHTML = '<div class="mv-unavail">Analysing…</div>';
       if (free) {
         curTv = null;
-        ['mvSymbolActions', 'mvQuantOut', 'mvPredOut'].forEach(function(id) { var e = document.getElementById(id); if (e) { e.style.display = id === 'mvSymbolActions' ? 'none' : ''; if (id !== 'mvSymbolActions') e.innerHTML = ''; } });
+        ['mvSymbolActions', 'mvQuantOut', 'mvPredOut', 'mvOverallOut'].forEach(function(id) { var e = document.getElementById(id); if (e) { e.style.display = id === 'mvSymbolActions' ? 'none' : ''; if (id !== 'mvSymbolActions') e.innerHTML = ''; } });
       }
       resultCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       if (btn) btn.disabled = true;
@@ -23244,21 +23387,46 @@ HTML_PAGE = r"""<!DOCTYPE html>
       h += '<div style="font-size:11px;color:#8a8474">' + esc(d.note) + '</div>';
       return h;
     }
+    function renderOverall(d) {
+      var col = d.bias === 'BULLISH' ? '#1a7f4b' : (d.bias === 'BEARISH' ? '#c0392b' : '#8a8474');
+      var c = d.components || {};
+      function chip(l, v) { return '<span style="display:inline-block;margin:2px 6px 2px 0;padding:2px 8px;border-radius:10px;background:#f3f1ea;font-size:11px">' + l + ' <b style="color:' + (v > 0.1 ? '#1a7f4b' : (v < -0.1 ? '#c0392b' : '#8a8474')) + '">' + (v >= 0 ? '+' : '') + n2(v, 2) + '</b></span>'; }
+      var h = '<div class="mv-lbl" style="margin-bottom:6px">OVERALL ANALYSIS — ' + esc(d.tvSymbol) + '</div>' +
+        '<div style="font-size:20px;font-weight:700;color:' + col + '">' + esc(d.bias) + ' <span style="font-size:13px;font-weight:400;color:#5b5648">· conviction ' + d.conviction + '%</span></div>' +
+        '<div style="margin:4px 0 8px">' + chip('Timeframes', c.mtf) + chip('Quant', c.quant) + chip('Predictive', c.pred) + '</div>';
+      if (d.plan) {
+        var p = d.plan;
+        h += '<div style="font-size:13px;margin-bottom:4px"><b>Entry:</b> go <b style="color:' + col + '">' + esc(p.action) + '</b> — ' + esc(p.entryType) + '</div>' +
+          '<div class="mv-sum-row" style="margin:6px 0 10px;grid-template-columns:repeat(auto-fit,minmax(110px,1fr))">' +
+          '<div class="mv-sum-box"><div class="mv-lbl">ENTRY</div><b>' + n2(p.entry) + '</b></div>' +
+          '<div class="mv-sum-box short"><div class="mv-lbl">SL</div><b>' + n2(p.sl) + '</b></div>' +
+          '<div class="mv-sum-box buy"><div class="mv-lbl">TP1 (1.5R)</div><b>' + n2(p.tp1) + '</b></div>' +
+          '<div class="mv-sum-box buy"><div class="mv-lbl">TP2 (3R)</div><b>' + n2(p.tp2) + '</b></div></div>';
+      } else {
+        h += '<div style="font-size:13px;margin-bottom:8px"><b>Entry / SL / TP1 / TP2:</b> none — no trade while the models disagree.</div>';
+      }
+      h += (d.comments || []).map(function(x) {
+        return '<div style="font-size:12.5px;line-height:1.55;color:#3d3a31;margin-bottom:7px;white-space:normal"><b>' + esc(x.title) + ':</b> ' + esc(x.text) + '</div>';
+      }).join('');
+      return h;
+    }
     function runExtra(kind, btn) {
-      var out = document.getElementById(kind === 'quant' ? 'mvQuantOut' : 'mvPredOut');
+      var out = document.getElementById({ quant: 'mvQuantOut', pred: 'mvPredOut', overall: 'mvOverallOut' }[kind]);
       if (!curTv) { out.innerHTML = '<div class="mv-unavail">Run Analyse first.</div>'; return; }
-      out.innerHTML = '<div class="mv-unavail">' + (kind === 'quant' ? 'Running quant analysis…' : 'Building predictions…') + ' (fetches 5 timeframes, can take ~15s)</div>';
+      out.innerHTML = '<div class="mv-unavail">' + ({ quant: 'Running quant analysis…', pred: 'Building predictions…', overall: 'Combining all analyses…' }[kind]) + ' (fetches 5 timeframes, can take ~20s)</div>';
       btn.disabled = true;
-      fetch('/api/dashboard/' + (kind === 'quant' ? 'quant' : 'predict') + '?tv=' + encodeURIComponent(curTv))
+      fetch('/api/dashboard/' + ({ quant: 'quant', pred: 'predict', overall: 'overall' }[kind]) + '?tv=' + encodeURIComponent(curTv))
         .then(function(r) { return r.json(); }).then(function(d) {
           btn.disabled = false;
           if (!d || !d.success) { out.innerHTML = '<div class="mv-unavail">' + esc((d && d.error) || 'Failed') + '</div>'; return; }
-          out.innerHTML = kind === 'quant' ? renderQuant(d) : renderPred(d);
+          out.innerHTML = kind === 'quant' ? renderQuant(d) : (kind === 'pred' ? renderPred(d) : renderOverall(d));
         }).catch(function() { btn.disabled = false; out.innerHTML = '<div class="mv-unavail">Network error.</div>'; });
     }
     var qBtn = document.getElementById('mvQuantBtn'), pBtn = document.getElementById('mvPredBtn');
     if (qBtn) qBtn.addEventListener('click', function() { runExtra('quant', qBtn); });
     if (pBtn) pBtn.addEventListener('click', function() { runExtra('pred', pBtn); });
+    var oBtn = document.getElementById('mvOverallBtn');
+    if (oBtn) oBtn.addEventListener('click', function() { runExtra('overall', oBtn); });
 
     // ---- Symbol tab: free-text ticker -> same multi-timeframe read ----
     var symInput = document.getElementById('mvSymbolInput'), symGo = document.getElementById('mvSymbolGo');
