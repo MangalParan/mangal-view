@@ -5157,6 +5157,8 @@ def _dash_quant_tf(candles):
         'rangePos': (last - lo) / (hi - lo) * 100 if hi > lo else 50.0,
         'ewmaSigma': sig * 100 if sig else None,
         'move1sd': last * sig if sig else None, 'last': last,
+        'mean20': m20, 'bbHi': m20 + 2 * s20, 'bbLo': m20 - 2 * s20,
+        'tstat': (mean / sd * (len(rets) ** 0.5)) if sd else 0.0,
     }
 
 def _dash_quant_summary(q):
@@ -5189,6 +5191,90 @@ def _dash_quant_summary(q):
                 ('%.2f' % t['hurst']) if t.get('hurst') is not None else 'n/a'))
     return lines
 
+_QB_TF_W = {'1d': 0.35, '1h': 0.25, '30m': 0.15, '15m': 0.15, '5m': 0.10}
+
+def _dash_quant_bias(q):
+    """Market bias from the quant statistics alone, with a factor-by-factor write-up.
+    Per timeframe: trend (log-price slope × R²), statistical drift (t-stat of mean return),
+    and position vs the 20-bar mean — read as momentum when Hurst >= 0.5 and as
+    mean-reversion (fade) when Hurst < 0.45."""
+    per, rows = {}, []
+    for tf, w in _QB_TF_W.items():
+        t = q.get(tf)
+        if not t or t.get('slopePct') is None or t.get('r2') is None:
+            continue
+        trend = (1 if t['slopePct'] > 0 else -1) * t['r2']
+        drift = max(-1.0, min(1.0, t['tstat'] / 2.0))
+        h = t.get('hurst')
+        zc = max(-1.0, min(1.0, t['z20'] / 2.0))
+        if h is not None and h < 0.45:
+            pos, pos_mode = -zc, 'fade'           # stretched above the mean in a reverting market is bearish
+        else:
+            pos, pos_mode = zc, 'momentum'
+        sc = 0.45 * trend + 0.25 * drift + 0.30 * pos
+        per[tf] = {'score': sc, 'trend': trend, 'drift': drift, 'pos': pos, 'posMode': pos_mode}
+    if not per:
+        return None
+    wsum = sum(_QB_TF_W[t] for t in per)
+    score = sum(_QB_TF_W[t] * per[t]['score'] for t in per) / wsum
+    bias = 'BULLISH' if score >= 0.15 else ('BEARISH' if score <= -0.15 else 'NEUTRAL')
+    conviction = int(round(min(1.0, abs(score) / 0.5) * 100))
+    d, h1, m15 = q.get('1d'), q.get('1h'), q.get('15m')
+    lab = lambda v: 'up' if v > 0.05 else ('down' if v < -0.05 else 'flat')
+    C = []
+    agree = [t for t in per if (per[t]['score'] > 0.05) == (score > 0) and abs(per[t]['score']) > 0.05]
+    tfs_txt = ', '.join(t.upper() + ' ' + lab(per[t]['score']) for t in per)
+    if bias == 'NEUTRAL':
+        vtxt0 = 'NEUTRAL — no net edge (blended quant score %+.2f). Timeframes are split: %s. Higher and lower timeframes pull in different directions, so wait for them to align.' % (score, tfs_txt)
+    else:
+        vtxt0 = '%s bias, conviction %d%% (blended quant score %+.2f). %d of %d timeframes agree with the call: %s.' % (bias, conviction, score, len(agree), len(per), tfs_txt)
+    C.append({'title': 'Verdict', 'text': vtxt0})
+    tt = []
+    for tf in ('1d', '1h', '15m'):
+        t = q.get(tf)
+        if t and tf in per:
+            sig = 'statistically significant' if abs(t['tstat']) >= 2 else 'not statistically significant'
+            tt.append('%s: log-price trend %s (%.3f%%/bar, R² %.2f), average return %+.3f%%/bar is %s (t=%.1f)' % (
+                tf.upper(), 'up' if t['slopePct'] > 0 else 'down', t['slopePct'], t['r2'], t['mean'] * 100, sig, t['tstat']))
+    C.append({'title': 'Trend & drift', 'text': '; '.join(tt) + '. A high R² with a significant t-stat means the direction is a real feature of the data, not noise.'})
+    if d:
+        pm = per['1d']['posMode']
+        if pm == 'fade':
+            txt = '1D is mean-reverting (Hurst %.2f), so stretch counts against the move: price is %+.1fσ from its 20-bar mean (%.2f), Bollinger %%B %.0f%%.' % (d['hurst'], d['z20'], d['mean20'], d['pctB'])
+        else:
+            txt = '1D is %s (Hurst %s), so price above the mean is read as strength: price is %+.1fσ from its 20-bar mean (%.2f), Bollinger %%B %.0f%%.' % (
+                'trending' if (d.get('hurst') or 0) >= 0.55 else 'close to a random walk', ('%.2f' % d['hurst']) if d.get('hurst') is not None else 'n/a', d['z20'], d['mean20'], d['pctB'])
+        if abs(d['z20']) >= 2:
+            txt += ' This is a statistical extreme (>2σ) — expect mean reversion pressure even inside a trend.'
+        C.append({'title': 'Position vs mean', 'text': txt})
+    regs = []
+    for tf in ('1d', '1h', '15m'):
+        t = q.get(tf)
+        if t and t.get('hurst') is not None:
+            regs.append('%s Hurst %.2f (%s), lag-1 autocorr %s' % (tf.upper(), t['hurst'],
+                        'persistent' if t['hurst'] > 0.55 else ('reverting' if t['hurst'] < 0.45 else 'random-like'),
+                        ('%+.2f' % t['autocorr1']) if t.get('autocorr1') is not None else 'n/a'))
+    C.append({'title': 'Regime & momentum persistence', 'text': '; '.join(regs) + '. Positive autocorrelation means moves tend to continue bar to bar; negative means they tend to give back.'})
+    if d:
+        tail = []
+        tail.append('Return skew %+.2f (%s)' % (d['skew'], 'more large down-moves than up' if d['skew'] < -0.3 else ('more large up-moves than down' if d['skew'] > 0.3 else 'roughly symmetric')))
+        if d['kurt'] > 2: tail.append('Fat tails (excess kurtosis %.1f) — sudden outsized moves are more likely than a normal curve implies' % d['kurt'])
+        tail.append('1-day VaR(95%%) %.2f%%, CVaR %.2f%%, up-days %.0f%%, price at %.0f%% of its sample range' % (d['var95'], d['cvar95'], d['upPct'], d['rangePos']))
+        C.append({'title': 'Distribution & risk', 'text': '. '.join(tail) + '.'})
+        vtxt = 'Volatility is at the %sth percentile of its own history' % d['volPct'] if d.get('volPct') is not None else ''
+        if d.get('bwPct') is not None and d['bwPct'] <= 15:
+            vtxt += '; Bollinger bandwidth is in its lowest %d%% — a squeeze, so a bigger move is likely soon and the bias above should be confirmed by the breakout direction' % max(d['bwPct'], 1)
+        elif d.get('volPct') is not None and d['volPct'] >= 80:
+            vtxt += ' — elevated: widen stops / cut size, and expect larger swings than usual'
+        if vtxt: C.append({'title': 'Volatility', 'text': vtxt + '.'})
+        flips = []
+        if bias != 'BEARISH': flips.append('a close below %.2f (the lower 2σ band) would turn the quant read bearish' % d['bbLo'])
+        if bias != 'BULLISH': flips.append('a close above %.2f (the upper 2σ band) would turn it bullish' % d['bbHi'])
+        flips.append('holding above the 20-bar mean %.2f keeps buyers in control, losing it shifts the balance to sellers' % d['mean20'])
+        C.append({'title': 'What would change the bias', 'text': '; '.join(flips).capitalize() + '. (1D levels.)'})
+    return {'bias': bias, 'conviction': conviction, 'score': round(score, 3),
+            'perTf': {t: round(v['score'], 3) for t, v in per.items()}, 'comments': C}
+
 @app.route('/api/dashboard/quant', methods=['GET'])
 @login_required
 def dashboard_quant():
@@ -5200,7 +5286,7 @@ def dashboard_quant():
     q = {tf: _dash_quant_tf(cdl.get(tf)) for tf in _DASH_ANALYSIS_TF}
     if not any(q.values()):
         return jsonify({'success': False, 'error': 'Not enough candle history for a quant read'}), 502
-    return jsonify({'success': True, 'tvSymbol': tv, 'timeframes': q, 'summary': _dash_quant_summary(q)})
+    return jsonify({'success': True, 'tvSymbol': tv, 'timeframes': q, 'summary': _dash_quant_summary(q), 'bias': _dash_quant_bias(q)})
 
 _PRED_HORIZONS = [('5m', '5 min'), ('15m', '15 min'), ('30m', '30 min'), ('1h', '1 hour'), ('1d', '1 day')]
 
@@ -23708,6 +23794,19 @@ HTML_PAGE = r"""<!DOCTYPE html>
       h += '</tbody></table><ul style="margin:8px 0 4px 18px;padding:0;font-size:12px;color:#5b5648;line-height:1.5">' +
            (d.summary || []).map(function(c) { return '<li>' + esc(c) + '</li>'; }).join('') + '</ul>' +
            '<div style="font-size:11px;color:#8a8474">Hurst &gt;0.55 trending, &lt;0.45 mean-reverting. Stats use the last ~300 bars of each timeframe.</div>';
+      if (d.bias) {
+        var b = d.bias, bc = b.bias === 'BULLISH' ? '#1a7f4b' : (b.bias === 'BEARISH' ? '#c0392b' : '#8a8474');
+        h += '<div style="margin-top:12px;padding-top:10px;border-top:1px solid #e6e1d6;white-space:normal">' +
+          '<div class="mv-lbl" style="margin-bottom:6px">MARKET BIAS (QUANT)</div>' +
+          '<div style="font-size:18px;font-weight:700;color:' + bc + '">' + esc(b.bias) + ' <span style="font-size:12px;font-weight:400;color:#5b5648">· conviction ' + b.conviction + '% · score ' + (b.score >= 0 ? '+' : '') + n2(b.score, 2) + '</span></div>' +
+          '<div style="margin:4px 0 8px">' + TF_ORDER.filter(function(t) { return b.perTf[t] != null; }).map(function(t) {
+            var v = b.perTf[t];
+            return '<span style="display:inline-block;margin:2px 6px 2px 0;padding:2px 8px;border-radius:10px;background:#f3f1ea;font-size:11px">' + TF_LABEL[t] + ' <b style="color:' + (v > 0.05 ? '#1a7f4b' : (v < -0.05 ? '#c0392b' : '#8a8474')) + '">' + (v >= 0 ? '+' : '') + n2(v, 2) + '</b></span>';
+          }).join('') + '</div>' +
+          (b.comments || []).map(function(x) {
+            return '<div style="font-size:12.5px;line-height:1.55;color:#3d3a31;margin-bottom:7px"><b>' + esc(x.title) + ':</b> ' + esc(x.text) + '</div>';
+          }).join('') + '</div>';
+      }
       return h;
     }
     function renderPred(d) {
