@@ -5437,6 +5437,238 @@ def dashboard_overall():
     r.update({'success': True, 'tvSymbol': tv})
     return jsonify(r)
 
+# --- Symbol tab: Identify algorithm — which kind of algorithmic behaviour is driving
+# price right now (inferred from price/volume footprints; not visible order flow). ---
+_ALGO_META = {
+    'trend': {
+        'name': 'Trend-following / momentum (CTA-style)',
+        'what': 'Systematic momentum and CTA-type programs are adding in the direction of the move: they buy strength / sell weakness, pyramid on pullbacks and trail stops. Price makes persistent, directional bars with shallow retracements.',
+        'expect': 'Continuation in the prevailing direction with shallow pullbacks to the fast EMA / SuperTrend. Moves tend to extend further than feels comfortable.',
+        'playbook': 'Trade WITH it: enter on pullbacks that hold the EMA 13 / SuperTrend, stop beyond the last swing, trail behind SuperTrend. Do not fade strength.',
+        'risk': 'Fails on a SuperTrend flip or a sharp reversal bar on rising volume — that is when trend algos unwind together and the move turns violent.'},
+    'meanrev': {
+        'name': 'Mean-reversion (VWAP / Bollinger reversion)',
+        'what': 'Reversion and execution algos are fading deviations: selling pops and buying dips back toward the moving average / VWAP. Price keeps snapping back to its mean and trends fail to follow through.',
+        'expect': 'Stretches away from the mean get pulled back; breakouts are likely to be false until volatility expands.',
+        'playbook': 'Fade extremes back toward the mean (VWAP / SMA20) with tight stops beyond the extreme; take profit at the mean, do not hold for a trend.',
+        'risk': 'A genuine breakout on a volatility burst ends the regime — a close well outside the bands with expanding range means stop fading.'},
+    'breakout': {
+        'name': 'Breakout / volatility-expansion algos',
+        'what': 'Volatility-breakout and stop-triggering algos are active: price is leaving its recent range on an expanded bar, often with a volume surge as resting stops and breakout orders fire.',
+        'expect': 'Follow-through in the breakout direction for several bars, then either a retest of the broken level or acceleration.',
+        'playbook': 'Trade the retest of the broken level in the breakout direction, stop back inside the range; avoid chasing the first expansion bar.',
+        'risk': 'A close back inside the old range signals a failed breakout (trap) and a fast move the other way.'},
+    'range': {
+        'name': 'Range-bound / market-making (liquidity provision)',
+        'what': 'Market-making and inventory-balancing algos dominate: they quote both sides, absorb flow and keep price oscillating inside a band with low directional conviction and frequent mean crossings.',
+        'expect': 'Rotations between support and resistance; small, overlapping candles; breakouts that go nowhere.',
+        'playbook': 'Sell near resistance / buy near support with stops just outside the range; reduce size; avoid trend entries in the middle of the range.',
+        'risk': 'Range ends when volatility expands — a decisive close outside the range on higher volume.'},
+    'compression': {
+        'name': 'Volatility compression (coiling before expansion)',
+        'what': 'Ranges are contracting to historically tight levels: liquidity providers are crowding price while breakout algos wait with orders just outside the range. Energy is building.',
+        'expect': 'A volatility expansion soon — direction not yet decided by the price action itself.',
+        'playbook': 'Do not guess direction: place the plan on both sides — enter only on a close outside the squeeze with expanding range, stop back inside.',
+        'risk': 'Early entries inside the squeeze get chopped; the first break is sometimes a fake-out.'},
+    'sweep': {
+        'name': 'Liquidity sweep / stop-hunt (reversal algos)',
+        'what': 'Price has just poked beyond an obvious swing high/low to trigger stops and then closed back inside — the footprint of liquidity-seeking algos harvesting resting orders before reversing.',
+        'expect': 'Reversal away from the swept level; the swept extreme becomes the invalidation point.',
+        'playbook': 'Trade the reversal after the reclaim: enter once price closes back inside, stop just beyond the sweep wick, target the opposite side of the range.',
+        'risk': 'If price closes beyond the swept level again it was a real breakout, not a sweep — exit.'},
+    'exhaustion': {
+        'name': 'Trend exhaustion / profit-taking (reversal risk)',
+        'what': 'The move is statistically stretched (far from its mean, RSI extreme) while momentum is fading: trend algos are crowded and late participants face profit-taking and mean-reversion flows.',
+        'expect': 'Stalling, divergence and a pullback toward the mean; a sharp reversal if momentum breaks.',
+        'playbook': 'Stop adding with the trend; tighten stops or scale out; counter-trend only after a confirmed momentum break (lower high / SuperTrend flip).',
+        'risk': 'Stretched markets can stay stretched — fading without a trigger is how traders get run over.'},
+}
+# per-algorithm direction logic uses these labels
+_ALGO_TF_W = {'5m': 0.25, '15m': 0.40, '1h': 0.35}
+
+def _clip01(v):
+    return 0.0 if v < 0 else (1.0 if v > 1 else v)
+
+def _dash_algo_features(candles):
+    import math
+    n = len(candles) if candles else 0
+    if n < 80:
+        return None
+    closes = [c['close'] for c in candles]
+    highs = [c['high'] for c in candles]; lows = [c['low'] for c in candles]; opens = [c['open'] for c in candles]
+    vols = [c.get('volume', 0) or 0 for c in candles]
+    last = closes[-1]
+    trs = [max(highs[i] - lows[i], abs(highs[i] - closes[i-1]), abs(lows[i] - closes[i-1])) for i in range(1, n)]
+    atr = sum(trs[:14]) / 14
+    for t in trs[14:]:
+        atr = (atr * 13 + t) / 14
+    if atr <= 0:
+        return None
+    la = _dash_local_adx(candles)
+    adx, pdi, mdi = la if la else (None, None, None)
+    logp = [math.log(v) for v in closes if v > 0]
+    rets = [logp[i] - logp[i-1] for i in range(1, len(logp))]
+    H = _q_hurst(logp[-200:])
+    ac1 = _q_autocorr(rets[-100:], 1)
+    slope, r2 = _q_linreg(logp[-50:])
+    sma20 = compute_sma(closes, 20)
+    w20 = closes[-20:]; m20 = sum(w20) / 20
+    s20 = (sum((v - m20) ** 2 for v in w20) / 19) ** 0.5
+    z20 = (last - m20) / s20 if s20 else 0.0
+    crosses = 0
+    prev = None
+    for i in range(n - 30, n):
+        side = closes[i] > sma20[i]
+        if prev is not None and side != prev:
+            crosses += 1
+        prev = side
+    bw = []
+    for i in range(20, n + 1):
+        w = closes[i-20:i]; mm = sum(w) / 20
+        ss = (sum((v - mm) ** 2 for v in w) / 19) ** 0.5
+        bw.append(4 * ss / mm if mm else 0)
+    bw_pct = sum(1 for b in bw if b <= bw[-1]) / len(bw) * 100
+    bw_ratio = (bw[-1] / bw[-6]) if len(bw) > 6 and bw[-6] else 1.0
+    exp = max(trs[-3:]) / atr
+    atr_ratio = (sum(trs[-5:]) / 5) / (sum(trs[-25:-5]) / 20) if len(trs) > 25 and sum(trs[-25:-5]) else 1.0
+    prior_hi = max(highs[-23:-3]); prior_lo = min(lows[-23:-3])
+    brk = 0
+    if max(closes[-3:]) > prior_hi: brk = 1
+    elif min(closes[-3:]) < prior_lo: brk = -1
+    vspike = None
+    if sum(vols[-33:]) > 0:
+        base = sum(vols[-33:-3]) / 30
+        vspike = (sum(vols[-3:]) / 3) / base if base else None
+    sweeps = []   # (+1 bullish sweep of lows, -1 bearish sweep of highs, wick ratio)
+    for i in range(n - 8, n):
+        ph, pl = max(highs[i-20:i]), min(lows[i-20:i])
+        rng = highs[i] - lows[i]
+        if rng <= 0: continue
+        if highs[i] > ph and closes[i] < ph:
+            sweeps.append((-1, (highs[i] - max(opens[i], closes[i])) / rng))
+        elif lows[i] < pl and closes[i] > pl:
+            sweeps.append((1, (min(opens[i], closes[i]) - lows[i]) / rng))
+    rsi = compute_rsi(candles, 14)[-1]['value']
+    roc_now = closes[-1] / closes[-6] - 1
+    roc_prev = closes[-6] / closes[-11] - 1
+    decel = 1.0 if (roc_now * roc_prev > 0 and abs(roc_now) < 0.6 * abs(roc_prev)) else (0.5 if roc_now * roc_prev < 0 else 0.0)
+    st = compute_supertrend(candles, 10, 3.0)
+    st_dir = (1 if st[-1]['direction'] == 1 else -1) if st else 0
+    e5, e13 = compute_ema(closes, 5), compute_ema(closes, 13)
+    ema_dir = 1 if e5[-1] > e13[-1] else -1
+    return {'H': H, 'adx': adx, 'pdi': pdi, 'mdi': mdi, 'ac1': ac1, 'slope': slope or 0.0, 'r2': r2 or 0.0, 'z20': z20,
+            'crosses': crosses, 'bwPct': bw_pct, 'bwRatio': bw_ratio, 'exp': exp, 'atrRatio': atr_ratio, 'brk': brk,
+            'vspike': vspike, 'sweeps': sweeps, 'rsi': rsi, 'decel': decel, 'stDir': st_dir, 'emaDir': ema_dir,
+            'last': last, 'atr': atr, 'prior_hi': prior_hi, 'prior_lo': prior_lo}
+
+def _dash_algo_scores(f):
+    """0-100 score per algorithm behaviour + the direction (-1..+1) that behaviour implies."""
+    H = f['H'] if f['H'] is not None else 0.5
+    adx = f['adx'] if f['adx'] is not None else 20.0
+    ac1 = f['ac1'] if f['ac1'] is not None else 0.0
+    sl = 1 if f['slope'] > 0 else -1
+    align = 1.0 if (f['stDir'] == sl and f['emaDir'] == sl) else (0.5 if (f['stDir'] == sl or f['emaDir'] == sl) else 0.0)
+    sc, dr = {}, {}
+    sc['trend'] = 100 * (0.30 * _clip01((H - 0.45) / 0.2) + 0.25 * _clip01((adx - 15) / 20) + 0.20 * _clip01((f['r2'] - 0.3) / 0.5) +
+                         0.15 * _clip01(ac1 / 0.15) + 0.10 * align)
+    dr['trend'] = sl
+    sc['meanrev'] = 100 * (0.30 * _clip01((0.55 - H) / 0.2) + 0.25 * _clip01(-ac1 / 0.15) + 0.20 * _clip01((f['crosses'] - 3) / 6) +
+                           0.15 * _clip01((25 - adx) / 15) + 0.10 * _clip01((abs(f['z20']) - 1) / 1.5))
+    dr['meanrev'] = (-1 if f['z20'] > 0 else 1) * _clip01(abs(f['z20']) / 2)
+    vw = 0.15 if f['vspike'] is not None else 0.0
+    raw = (0.35 * _clip01((f['exp'] - 1.2) / 1.3) + 0.30 * (1.0 if f['brk'] else 0.0) +
+           0.20 * _clip01((f['bwRatio'] - 1) / 0.5) + vw * _clip01(((f['vspike'] or 1) - 1.2) / 1.0))
+    sc['breakout'] = 100 * raw / (0.85 + vw)
+    dr['breakout'] = f['brk'] if f['brk'] else (1 if f['last'] > f['prior_hi'] - 0 else -1) * 0.5
+    sc['range'] = 100 * (0.30 * _clip01((20 - adx) / 12) + 0.25 * _clip01((0.52 - H) / 0.12) + 0.25 * _clip01((40 - f['bwPct']) / 30) +
+                         0.20 * _clip01((f['crosses'] - 3) / 6))
+    mid = (f['prior_hi'] + f['prior_lo']) / 2
+    dr['range'] = -0.4 if f['last'] > mid else 0.4           # fade the edge it's nearer to
+    sc['compression'] = 100 * (0.50 * _clip01((20 - f['bwPct']) / 15) + 0.30 * _clip01((0.9 - f['atrRatio']) / 0.4) + 0.20 * _clip01((20 - adx) / 10))
+    dr['compression'] = 0.0
+    ns = len(f['sweeps'])
+    wick = sum(w for _, w in f['sweeps']) / ns if ns else 0
+    sc['sweep'] = 100 * (0.60 * min(1.0, ns / 2) + 0.25 * _clip01(wick / 0.6) + 0.15 * (1.0 if adx < 25 else 0.0)) if ns else 0.0
+    dr['sweep'] = (sum(d for d, _ in f['sweeps']) / ns) if ns else 0.0
+    rs = f['rsi']
+    rx = _clip01((rs - 70) / 15) if rs > 50 else _clip01((30 - rs) / 15)
+    sc['exhaustion'] = 100 * (0.35 * _clip01((abs(f['z20']) - 1.5) / 1.5) + 0.30 * rx + 0.20 * f['decel'] + 0.15 * (1.0 if sc['trend'] > 50 else 0.0))
+    dr['exhaustion'] = -1 if f['z20'] > 0 else 1
+    return {k: round(v, 1) for k, v in sc.items()}, dr
+
+def _dash_identify_algo(tv):
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+    cdl = _dash_candles_all(tv)
+    feats, scores, dirs = {}, {}, {}
+    for tf in _ALGO_TF_W:
+        f = _dash_algo_features(cdl.get(tf))
+        if f:
+            feats[tf] = f
+            scores[tf], dirs[tf] = _dash_algo_scores(f)
+    if not feats:
+        return None
+    wsum = sum(_ALGO_TF_W[t] for t in feats)
+    agg = {a: sum(_ALGO_TF_W[t] * scores[t][a] for t in feats) / wsum for a in _ALGO_META}
+    ranked = sorted(agg.items(), key=lambda kv: -kv[1])
+    top, top_s = ranked[0]
+    second_s = ranked[1][1]
+    conf = int(round(top_s * (0.6 + 0.4 * min(1.0, (top_s - second_s) / 25.0))))
+    # bias implied by the mix of behaviours (each algorithm's share × its direction), blended with the MTF trend vote
+    tot = sum(agg.values()) or 1.0
+    algo_bias = sum(_ALGO_TF_W[t] / wsum * sum(scores[t][a] / (sum(scores[t].values()) or 1.0) * dirs[t][a] for a in _ALGO_META) for t in feats)
+    with _TPE(max_workers=5) as ex:
+        out = {tf: f.result() for tf, f in {tf: ex.submit(_dash_tf_analysis, tv, tf) for tf in _DASH_ANALYSIS_TF}.items()}
+    dsse = _dash_dsse(out) if any(out.values()) else None
+    mtf = dsse['score'] if dsse else 0.0
+    bias_score = 0.6 * algo_bias * 2 + 0.4 * mtf       # algo_bias is a share-weighted average, so scale up
+    bias_score = max(-1.0, min(1.0, bias_score))
+    bias = 'BULLISH' if bias_score >= 0.2 else ('BEARISH' if bias_score <= -0.2 else 'NEUTRAL')
+    # evidence for the winning algorithm on the two main timeframes
+    ev = []
+    for tf in ('1h', '15m', '5m'):
+        f = feats.get(tf)
+        if not f: continue
+        bits = []
+        if f['H'] is not None: bits.append('Hurst %.2f' % f['H'])
+        if f['adx'] is not None: bits.append('ADX %.0f' % f['adx'])
+        if f['ac1'] is not None: bits.append('autocorr %+.2f' % f['ac1'])
+        bits.append('R² %.2f' % f['r2'])
+        bits.append('%d mean-crossings/30 bars' % f['crosses'])
+        bits.append('Bollinger width %dth pctile' % round(f['bwPct']))
+        bits.append('last-3-bar range %.1f× ATR' % f['exp'])
+        bits.append('z-score %+.1f' % f['z20'])
+        bits.append('RSI %.0f' % f['rsi'])
+        if f['vspike'] is not None: bits.append('volume %.1f× normal' % f['vspike'])
+        if f['brk']: bits.append('closed %s the prior 20-bar range' % ('above' if f['brk'] > 0 else 'below'))
+        if f['sweeps']: bits.append('%d liquidity sweep(s) in last 8 bars' % len(f['sweeps']))
+        ev.append('%s: %s.' % (tf.upper(), ', '.join(bits)))
+    ref = out.get('1h') or out.get('1d') or {}
+    return {'algo': top, 'name': _ALGO_META[top]['name'], 'confidence': conf,
+            'runnerUp': {'algo': ranked[1][0], 'name': _ALGO_META[ranked[1][0]]['name'], 'score': round(second_s, 1)},
+            'scores': [{'algo': k, 'name': _ALGO_META[k]['name'], 'score': round(v, 1)} for k, v in ranked],
+            'what': _ALGO_META[top]['what'], 'expect': _ALGO_META[top]['expect'],
+            'playbook': _ALGO_META[top]['playbook'], 'risk': _ALGO_META[top]['risk'],
+            'evidence': ev, 'bias': bias, 'biasScore': round(bias_score, 3),
+            'mtfScore': round(mtf, 3), 'algoBias': round(algo_bias, 3),
+            'support': ref.get('support'), 'resistance': ref.get('resistance'), 'last': feats.get('15m', next(iter(feats.values())))['last'],
+            'note': 'Inferred from price and volume footprints on the 5m/15m/1H candles (~300 bars each) — it classifies the behaviour that best matches what is happening, it cannot see actual orders, option OI or the specific algorithms running. Not financial advice.'}
+
+@app.route('/api/dashboard/algo', methods=['GET'])
+@login_required
+def dashboard_algo():
+    import re as _re
+    tv = (request.args.get('tv') or '').strip().upper()
+    if not _re.fullmatch(_DASH_TV_SYM_RE, tv):
+        return jsonify({'success': False, 'error': 'Run Analyse first'}), 400
+    try:
+        r = _dash_identify_algo(tv)
+    except Exception as e:
+        return jsonify({'success': False, 'error': 'Algorithm identification failed: ' + str(e)[:200]}), 500
+    if not r:
+        return jsonify({'success': False, 'error': 'Not enough candle history for ' + tv}), 502
+    r.update({'success': True, 'tvSymbol': tv})
+    return jsonify(r)
+
 # --- Stocks Investing tab: pick a category (Momentum / Positional F&O /
 # Intraday F&O), rank the universe with the existing _tg_scan logic (same
 # ranking the Telegram alerts + Stocks Bot panel already use), and run the
@@ -23161,10 +23393,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <button class="mv-analyse-btn" id="mvQuantBtn" type="button">Quant analysis</button>
             <button class="mv-analyse-btn" id="mvPredBtn" type="button">Predictive analysis</button>
             <button class="mv-analyse-btn" id="mvOverallBtn" type="button">Overall analysis</button>
+            <button class="mv-analyse-btn" id="mvAlgoBtn" type="button">Identify algorithm</button>
           </div>
           <div id="mvQuantOut" style="margin-top:12px"></div>
           <div id="mvPredOut" style="margin-top:12px"></div>
           <div id="mvOverallOut" style="margin-top:12px"></div>
+          <div id="mvAlgoOut" style="margin-top:12px"></div>
         </div>
       </div>
     </div>
@@ -23408,7 +23642,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       body.innerHTML = '<div class="mv-unavail">Analysing…</div>';
       if (free) {
         curTv = null;
-        ['mvSymbolActions', 'mvQuantOut', 'mvPredOut', 'mvOverallOut'].forEach(function(id) { var e = document.getElementById(id); if (e) { e.style.display = id === 'mvSymbolActions' ? 'none' : ''; if (id !== 'mvSymbolActions') e.innerHTML = ''; } });
+        ['mvSymbolActions', 'mvQuantOut', 'mvPredOut', 'mvOverallOut', 'mvAlgoOut'].forEach(function(id) { var e = document.getElementById(id); if (e) { e.style.display = id === 'mvSymbolActions' ? 'none' : ''; if (id !== 'mvSymbolActions') e.innerHTML = ''; } });
       }
       resultCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       if (btn) btn.disabled = true;
@@ -23520,16 +23754,40 @@ HTML_PAGE = r"""<!DOCTYPE html>
       }).join('');
       return h;
     }
+    function renderAlgo(d) {
+      var col = d.bias === 'BULLISH' ? '#1a7f4b' : (d.bias === 'BEARISH' ? '#c0392b' : '#8a8474');
+      var confTxt = d.confidence >= 55 ? 'clear' : (d.confidence >= 35 ? 'moderate' : 'low — behaviour is mixed');
+      function sec(t, x) { return '<div style="font-size:12.5px;line-height:1.55;color:#3d3a31;margin-bottom:7px;white-space:normal"><b>' + t + ':</b> ' + esc(x) + '</div>'; }
+      var h = '<div class="mv-lbl" style="margin-bottom:6px">ALGORITHM IDENTIFIED — ' + esc(d.tvSymbol) + '</div>' +
+        '<div style="font-size:17px;font-weight:700;color:#1d1b16">' + esc(d.name) + '</div>' +
+        '<div style="font-size:12px;color:#5b5648;margin:2px 0 8px">Match score ' + d.confidence + '% (' + confTxt + ') · runner-up: ' + esc(d.runnerUp.name) + ' (' + n2(d.runnerUp.score, 0) + ')</div>' +
+        '<div class="mv-sum-row" style="margin:4px 0 10px;grid-template-columns:repeat(auto-fit,minmax(130px,1fr))">' +
+          '<div class="mv-sum-box ' + (d.bias === 'BULLISH' ? 'buy' : (d.bias === 'BEARISH' ? 'short' : '')) + '"><div class="mv-lbl">MARKET BIAS</div><b style="color:' + col + '">' + esc(d.bias) + '</b></div>' +
+          '<div class="mv-sum-box"><div class="mv-lbl">SUPPORT (1H)</div><b>' + (d.support != null ? n2(d.support) : '—') + '</b></div>' +
+          '<div class="mv-sum-box"><div class="mv-lbl">RESISTANCE (1H)</div><b>' + (d.resistance != null ? n2(d.resistance) : '—') + '</b></div></div>';
+      h += '<div class="mv-lbl" style="margin:4px 0">BEHAVIOUR SCORES</div>';
+      (d.scores || []).forEach(function(x, i) {
+        h += '<div style="display:flex;align-items:center;gap:8px;font-size:11.5px;margin-bottom:3px"><div style="flex:0 0 46%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;' + (i === 0 ? 'font-weight:700' : 'color:#5b5648') + '">' + esc(x.name) + '</div>' +
+          '<div style="flex:1;background:#f3f1ea;border-radius:4px;height:8px"><div style="width:' + Math.max(2, Math.round(x.score)) + '%;height:8px;border-radius:4px;background:' + (i === 0 ? '#1d1b16' : '#b9b3a2') + '"></div></div>' +
+          '<div style="flex:0 0 28px;text-align:right">' + n2(x.score, 0) + '</div></div>';
+      });
+      h += '<div style="margin-top:10px">' + sec('What is executing', d.what) + sec('What to expect', d.expect) + sec('Playbook', d.playbook) + sec('Risk / when it ends', d.risk) +
+        sec('Market bias', d.bias + ' (score ' + (d.biasScore >= 0 ? '+' : '') + n2(d.biasScore, 2) + ': behaviour-implied direction ' + (d.algoBias >= 0 ? '+' : '') + n2(d.algoBias, 2) + ' × 60% blended with multi-timeframe trend ' + (d.mtfScore >= 0 ? '+' : '') + n2(d.mtfScore, 2) + ' × 40%).') + '</div>';
+      h += '<div class="mv-lbl" style="margin:6px 0 3px">EVIDENCE</div><ul style="margin:0 0 6px 18px;padding:0;font-size:12px;color:#5b5648;line-height:1.5">' +
+        (d.evidence || []).map(function(e) { return '<li>' + esc(e) + '</li>'; }).join('') + '</ul>' +
+        '<div style="font-size:11px;color:#8a8474">' + esc(d.note) + '</div>';
+      return h;
+    }
     function runExtra(kind, btn) {
-      var out = document.getElementById({ quant: 'mvQuantOut', pred: 'mvPredOut', overall: 'mvOverallOut' }[kind]);
+      var out = document.getElementById({ quant: 'mvQuantOut', pred: 'mvPredOut', overall: 'mvOverallOut', algo: 'mvAlgoOut' }[kind]);
       if (!curTv) { out.innerHTML = '<div class="mv-unavail">Run Analyse first.</div>'; return; }
-      out.innerHTML = '<div class="mv-unavail">' + ({ quant: 'Running quant analysis…', pred: 'Building predictions…', overall: 'Combining all analyses…' }[kind]) + ' (fetches 5 timeframes, can take ~20s)</div>';
+      out.innerHTML = '<div class="mv-unavail">' + ({ quant: 'Running quant analysis…', pred: 'Building predictions…', overall: 'Combining all analyses…', algo: 'Identifying the active algorithm…' }[kind]) + ' (fetches 5 timeframes, can take ~20s)</div>';
       btn.disabled = true;
-      fetch('/api/dashboard/' + ({ quant: 'quant', pred: 'predict', overall: 'overall' }[kind]) + '?tv=' + encodeURIComponent(curTv))
+      fetch('/api/dashboard/' + ({ quant: 'quant', pred: 'predict', overall: 'overall', algo: 'algo' }[kind]) + '?tv=' + encodeURIComponent(curTv))
         .then(function(r) { return r.json(); }).then(function(d) {
           btn.disabled = false;
           if (!d || !d.success) { out.innerHTML = '<div class="mv-unavail">' + esc((d && d.error) || 'Failed') + '</div>'; return; }
-          out.innerHTML = kind === 'quant' ? renderQuant(d) : (kind === 'pred' ? renderPred(d) : renderOverall(d));
+          out.innerHTML = kind === 'quant' ? renderQuant(d) : (kind === 'pred' ? renderPred(d) : (kind === 'algo' ? renderAlgo(d) : renderOverall(d)));
         }).catch(function() { btn.disabled = false; out.innerHTML = '<div class="mv-unavail">Network error.</div>'; });
     }
     var qBtn = document.getElementById('mvQuantBtn'), pBtn = document.getElementById('mvPredBtn');
@@ -23537,6 +23795,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
     if (pBtn) pBtn.addEventListener('click', function() { runExtra('pred', pBtn); });
     var oBtn = document.getElementById('mvOverallBtn');
     if (oBtn) oBtn.addEventListener('click', function() { runExtra('overall', oBtn); });
+    var aBtn = document.getElementById('mvAlgoBtn');
+    if (aBtn) aBtn.addEventListener('click', function() { runExtra('algo', aBtn); });
 
     // ---- Symbol tab: free-text ticker -> same multi-timeframe read ----
     var symInput = document.getElementById('mvSymbolInput'), symGo = document.getElementById('mvSymbolGo');
