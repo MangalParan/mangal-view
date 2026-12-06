@@ -4899,6 +4899,294 @@ def dashboard_analyse():
     return jsonify({'success': True, 'symbol': symbol, 'tvSymbol': tv_symbol, 'entry': entry, 'side': side,
                     'fundamentals': fundamentals, 'timeframes': out, 'dsse': _dash_dsse(out)})
 
+# --- Symbol tab: Quant analysis + Predictive analysis (statistical, no Claude call). ---
+_DASH_CANDLE_CACHE = {}   # {(tv_symbol, interval): (ts, candles)}
+
+def _dash_candles(tv_symbol, interval):
+    key = (tv_symbol, interval)
+    now = _zd_time.time()
+    ent = _DASH_CANDLE_CACHE.get(key)
+    if ent and now - ent[0] < 60:
+        return ent[1]
+    try:
+        c = fetch_tradingview_data(interval, tv_symbol)
+    except Exception:
+        c = None
+    c = c or []
+    if c:
+        _DASH_CANDLE_CACHE[key] = (now, c)
+    return c
+
+def _dash_candles_all(tv_symbol):
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+    with _TPE(max_workers=len(_DASH_ANALYSIS_TF)) as ex:
+        futs = {tf: ex.submit(_dash_candles, tv_symbol, tf) for tf in _DASH_ANALYSIS_TF}
+        return {tf: f.result() for tf, f in futs.items()}
+
+_DASH_TV_SYM_RE = r'[A-Z0-9&_\-\.!]{1,30}:[A-Z0-9&_\-\.!]{1,30}'
+
+def _q_stats(x):
+    """mean, stdev, skew, excess kurtosis of a list."""
+    n = len(x)
+    if n < 8:
+        return None
+    m = sum(x) / n
+    var = sum((v - m) ** 2 for v in x) / (n - 1)
+    sd = var ** 0.5
+    if sd == 0:
+        return m, 0.0, 0.0, 0.0
+    sk = sum(((v - m) / sd) ** 3 for v in x) / n
+    ku = sum(((v - m) / sd) ** 4 for v in x) / n - 3.0
+    return m, sd, sk, ku
+
+def _q_autocorr(x, lag=1):
+    n = len(x)
+    if n < lag + 8:
+        return None
+    m = sum(x) / n
+    den = sum((v - m) ** 2 for v in x)
+    if den == 0:
+        return 0.0
+    return sum((x[i] - m) * (x[i - lag] - m) for i in range(lag, n)) / den
+
+def _q_hurst(logp):
+    """Hurst exponent from the scaling of lagged log-price differences:
+    std(x[t+k]-x[t]) ~ k^H.  H>0.5 persistent/trending, H<0.5 mean-reverting."""
+    import math
+    if len(logp) < 60:
+        return None
+    xs, ys = [], []
+    for k in (2, 4, 8, 16, 32):
+        d = [logp[i + k] - logp[i] for i in range(len(logp) - k)]
+        if len(d) < 10:
+            continue
+        m = sum(d) / len(d)
+        sd = (sum((v - m) ** 2 for v in d) / (len(d) - 1)) ** 0.5
+        if sd > 0:
+            xs.append(math.log(k)); ys.append(math.log(sd))
+    if len(xs) < 3:
+        return None
+    mx, my = sum(xs) / len(xs), sum(ys) / len(ys)
+    den = sum((a - mx) ** 2 for a in xs)
+    return sum((a - mx) * (b - my) for a, b in zip(xs, ys)) / den if den else None
+
+def _q_linreg(y):
+    """slope per bar and R^2 of y on 0..n-1."""
+    n = len(y)
+    if n < 10:
+        return None, None
+    xm, ym = (n - 1) / 2.0, sum(y) / n
+    sxx = sum((i - xm) ** 2 for i in range(n))
+    sxy = sum((i - xm) * (y[i] - ym) for i in range(n))
+    syy = sum((v - ym) ** 2 for v in y)
+    if sxx == 0 or syy == 0:
+        return 0.0, 0.0
+    return sxy / sxx, (sxy * sxy) / (sxx * syy)
+
+def _q_ewma_sigma(rets, lam=0.94):
+    if len(rets) < 10:
+        return None
+    var = sum(r * r for r in rets[:10]) / 10
+    for r in rets[10:]:
+        var = lam * var + (1 - lam) * r * r
+    return var ** 0.5
+
+def _dash_quant_tf(candles):
+    import math
+    if not candles or len(candles) < 60:
+        return None
+    closes = [c['close'] for c in candles]
+    if min(closes) <= 0:
+        return None
+    logp = [math.log(v) for v in closes]
+    rets = [logp[i] - logp[i - 1] for i in range(1, len(logp))]
+    st = _q_stats(rets)
+    if not st:
+        return None
+    mean, sd, skew, kurt = st
+    last = closes[-1]
+    w20 = closes[-20:]
+    m20 = sum(w20) / 20
+    s20 = (sum((v - m20) ** 2 for v in w20) / 19) ** 0.5
+    z20 = (last - m20) / s20 if s20 else 0.0
+    pctb = (last - (m20 - 2 * s20)) / (4 * s20) * 100 if s20 else 50.0
+    bw_series = []
+    for i in range(20, len(closes) + 1):
+        w = closes[i - 20:i]
+        mm = sum(w) / 20
+        ss = (sum((v - mm) ** 2 for v in w) / 19) ** 0.5
+        bw_series.append(4 * ss / mm if mm else 0)
+    bw_pct = round(sum(1 for b in bw_series if b <= bw_series[-1]) / len(bw_series) * 100) if bw_series else None
+    slope, r2 = _q_linreg(logp[-50:])
+    h = _q_hurst(logp)
+    ac1 = _q_autocorr(rets, 1)
+    # rolling 20-bar vol percentile
+    vols = []
+    for i in range(20, len(rets) + 1):
+        w = rets[i - 20:i]
+        mw = sum(w) / 20
+        vols.append((sum((v - mw) ** 2 for v in w) / 19) ** 0.5)
+    vol_pct = round(sum(1 for v in vols if v <= vols[-1]) / len(vols) * 100) if vols else None
+    srt = sorted(rets)
+    k5 = max(1, int(len(srt) * 0.05))
+    var95 = -srt[k5 - 1]
+    cvar95 = -sum(srt[:k5]) / k5
+    peak, mdd = closes[0], 0.0
+    for v in closes:
+        peak = max(peak, v)
+        mdd = max(mdd, (peak - v) / peak)
+    hi, lo = max(closes), min(closes)
+    sig = _q_ewma_sigma(rets)
+    return {
+        'bars': len(candles), 'mean': mean, 'std': sd, 'skew': skew, 'kurt': kurt,
+        'upPct': round(sum(1 for r in rets if r > 0) / len(rets) * 100, 1),
+        'autocorr1': ac1, 'hurst': h, 'z20': z20, 'pctB': pctb, 'bwPct': bw_pct,
+        'slopePct': slope * 100 if slope is not None else None, 'r2': r2,
+        'volPct': vol_pct, 'var95': var95 * 100, 'cvar95': cvar95 * 100, 'maxDD': mdd * 100,
+        'rangePos': (last - lo) / (hi - lo) * 100 if hi > lo else 50.0,
+        'ewmaSigma': sig * 100 if sig else None,
+        'move1sd': last * sig if sig else None, 'last': last,
+    }
+
+def _dash_quant_summary(q):
+    """Plain-language read of the 1D / 1H / 15m quant numbers."""
+    lines = []
+    d = q.get('1d')
+    if d:
+        h, r2 = d.get('hurst'), d.get('r2')
+        if h is not None:
+            regime = ('TRENDING (persistent)' if h > 0.55 else 'MEAN-REVERTING' if h < 0.45 else 'RANDOM-WALK-like')
+            lines.append('1D regime: %s — Hurst %.2f, trend fit R² %.2f.' % (regime, h, r2 or 0))
+        lines.append('1D volatility: %.1f%% annualised, now at the %sth percentile of its own history; 1-day VaR(95%%) %.2f%%, CVaR %.2f%%, max drawdown in sample %.1f%%.' % (
+            d['std'] * 100 * (252 ** 0.5), d.get('volPct', '—'), d['var95'], d['cvar95'], d['maxDD']))
+        if abs(d['z20']) >= 2:
+            lines.append('1D price is %.1f standard deviations %s its 20-bar mean — stretched, mean-reversion risk.' % (abs(d['z20']), 'above' if d['z20'] > 0 else 'below'))
+        else:
+            lines.append('1D price is %+.1f σ from its 20-bar mean (Bollinger %%B %.0f) — not statistically stretched.' % (d['z20'], d['pctB']))
+        if d.get('bwPct') is not None and d['bwPct'] <= 15:
+            lines.append('1D Bollinger bandwidth is in its lowest %d%% — volatility squeeze, a larger move is statistically likely soon (direction unknown).' % max(d['bwPct'], 1))
+        if abs(d['skew']) > 0.5 or d['kurt'] > 2:
+            lines.append('1D return distribution is %s with fat tails (skew %.2f, excess kurtosis %.2f) — a normal-distribution stop/size can understate risk.' % (
+                'left-skewed' if d['skew'] < 0 else 'right-skewed', d['skew'], d['kurt']))
+        lines.append('1D range position: %.0f%% of the sample high–low range.' % d['rangePos'])
+    for tf in ('1h', '15m'):
+        t = q.get(tf)
+        if t and t.get('ewmaSigma'):
+            lines.append('%s: next-bar 1σ move ≈ %.2f (%.2f%%); lag-1 autocorrelation %s; Hurst %s.' % (
+                tf.upper(), t['move1sd'], t['ewmaSigma'],
+                ('%+.2f' % t['autocorr1']) if t.get('autocorr1') is not None else 'n/a',
+                ('%.2f' % t['hurst']) if t.get('hurst') is not None else 'n/a'))
+    return lines
+
+@app.route('/api/dashboard/quant', methods=['GET'])
+@login_required
+def dashboard_quant():
+    import re as _re
+    tv = (request.args.get('tv') or '').strip().upper()
+    if not _re.fullmatch(_DASH_TV_SYM_RE, tv):
+        return jsonify({'success': False, 'error': 'Run Analyse first'}), 400
+    cdl = _dash_candles_all(tv)
+    q = {tf: _dash_quant_tf(cdl.get(tf)) for tf in _DASH_ANALYSIS_TF}
+    if not any(q.values()):
+        return jsonify({'success': False, 'error': 'Not enough candle history for a quant read'}), 502
+    return jsonify({'success': True, 'tvSymbol': tv, 'timeframes': q, 'summary': _dash_quant_summary(q)})
+
+_PRED_HORIZONS = [('5m', '5 min'), ('15m', '15 min'), ('30m', '30 min'), ('1h', '1 hour'), ('1d', '1 day')]
+
+def _dash_predict_tf(candles):
+    """Next-bar direction model for one timeframe. Each bar is described by 5 binary
+    features (EMA5>EMA13, RSI>50, close>SMA20, 3-bar momentum up, SuperTrend bullish);
+    P(next bar up | feature state) is learned walk-forward from the bars before it
+    (shrunk toward the base rate), and the *same* walk-forward run measures how often
+    the model's confident calls were right — so every prediction carries its own
+    out-of-sample hit-rate instead of an unverifiable claim."""
+    import math
+    n = len(candles) if candles else 0
+    if n < 80:
+        return None
+    closes = [c['close'] for c in candles]
+    ema5, ema13 = compute_ema(closes, 5), compute_ema(closes, 13)
+    rsi = [r['value'] for r in compute_rsi(candles, 14)]
+    stl = compute_supertrend(candles, 10, 3.0)
+    off = n - len(stl)          # compute_supertrend drops its warm-up bars
+    if off < 0 or len(rsi) != n:
+        return None
+    sma20 = compute_sma(closes, 20)
+    def key(i):
+        return (int(ema5[i] > ema13[i]), int(rsi[i] > 50), int(closes[i] > sma20[i]),
+                int(closes[i] > closes[i - 3]), int(stl[i - off]['direction'] == 1))
+    START = max(30, off)
+    A = 5.0
+    up, tot, rsum = {}, {}, {}
+    gu = gt = 0
+    gsum = 0.0
+    hits = calls = 0
+    base_hits = 0
+    for i in range(START, n - 1):
+        k = key(i)
+        r = closes[i + 1] / closes[i] - 1
+        base = (gu + 1) / (gt + 2)
+        p = (up.get(k, 0) + A * base) / (tot.get(k, 0) + A)
+        if tot.get(k, 0) >= 5 and abs(p - 0.5) >= 0.04:
+            calls += 1
+            if (p > 0.5) == (r > 0):
+                hits += 1
+        if tot.get(k, 0) >= 5 and abs(p - 0.5) >= 0.04 and (base > 0.5) == (r > 0):
+            base_hits += 1
+        up[k] = up.get(k, 0) + (1 if r > 0 else 0)
+        tot[k] = tot.get(k, 0) + 1
+        rsum[k] = rsum.get(k, 0.0) + r
+        gu += 1 if r > 0 else 0
+        gt += 1
+        gsum += r
+    k = key(n - 1)
+    base = (gu + 1) / (gt + 2)
+    p_up = (up.get(k, 0) + A * base) / (tot.get(k, 0) + A)
+    exp_ret = rsum.get(k, 0.0) / (tot.get(k, 0) + A)
+    rets = [closes[i] / closes[i - 1] - 1 for i in range(1, n)]
+    sig = _q_ewma_sigma(rets) or 0.0
+    last = closes[-1]
+    acc = hits / calls * 100 if calls else None
+    base_acc = base_hits / calls * 100 if calls else None
+    if p_up >= 0.55:   direction = 'UP'
+    elif p_up <= 0.45: direction = 'DOWN'
+    else:              direction = 'SIDEWAYS'
+    edge = (acc - base_acc) if (acc is not None and base_acc is not None) else None
+    if acc is None or calls < 40 or tot.get(k, 0) < 10 or edge is None:
+        reliability = 'LOW'
+    elif acc >= 58 and edge >= 5:   reliability = 'HIGH'
+    elif acc >= 53 and edge >= 2:   reliability = 'MEDIUM'
+    else:                           reliability = 'LOW'   # no proven edge over always guessing the majority direction
+    return {
+        'last': round(last, 4), 'direction': direction, 'probUp': round(p_up * 100, 1),
+        'expectedPrice': round(last * (1 + exp_ret), 4), 'expectedMovePct': round(exp_ret * 100, 3),
+        'rangeLow': round(last * (1 - sig), 4), 'rangeHigh': round(last * (1 + sig), 4), 'sigmaPct': round(sig * 100, 3),
+        'backtestAcc': round(acc, 1) if acc is not None else None,
+        'naiveAcc': round(base_acc, 1) if base_acc is not None else None,
+        'backtestCalls': calls, 'sampleInState': tot.get(k, 0), 'bars': n, 'reliability': reliability,
+    }
+
+@app.route('/api/dashboard/predict', methods=['GET'])
+@login_required
+def dashboard_predict():
+    import re as _re
+    tv = (request.args.get('tv') or '').strip().upper()
+    if not _re.fullmatch(_DASH_TV_SYM_RE, tv):
+        return jsonify({'success': False, 'error': 'Run Analyse first'}), 400
+    cdl = _dash_candles_all(tv)
+    rows = []
+    for tf, label in _PRED_HORIZONS:
+        try:
+            r = _dash_predict_tf(cdl.get(tf))
+        except Exception:
+            r = None
+        rows.append({'tf': tf, 'label': label, 'pred': r})
+    if not any(x['pred'] for x in rows):
+        return jsonify({'success': False, 'error': 'Not enough candle history to predict'}), 502
+    return jsonify({'success': True, 'tvSymbol': tv, 'rows': rows,
+                    'note': 'Statistical next-bar model (walk-forward tested on this symbol\'s own recent candles). '
+                            'Markets are not predictable with certainty — treat probabilities and the shown hit-rate, not the headline direction, as the signal.'})
+
 # --- Stocks Investing tab: pick a category (Momentum / Positional F&O /
 # Intraday F&O), rank the universe with the existing _tg_scan logic (same
 # ranking the Telegram alerts + Stocks Bot panel already use), and run the
@@ -22617,6 +22905,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div class="mv-chain-sub">1D · 1H · 30m · 15m · 5m — Support/Resistance, SuperTrend(10,3), EMA 5/13 cross, RSI, ADX, SMA50/200, order flow</div>
         <div class="mv-sum-row" id="mvSymbolSummary" style="margin-top:8px"></div>
         <div class="mv-tf-table-wrap" id="mvSymbolBody"></div>
+        <div id="mvSymbolActions" style="display:none;margin-top:14px;padding-top:12px;border-top:1px solid #e6e1d6">
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="mv-analyse-btn" id="mvQuantBtn" type="button">Quant analysis</button>
+            <button class="mv-analyse-btn" id="mvPredBtn" type="button">Predictive analysis</button>
+          </div>
+          <div id="mvQuantOut" style="margin-top:12px"></div>
+          <div id="mvPredOut" style="margin-top:12px"></div>
+        </div>
       </div>
     </div>
 
@@ -22857,6 +23153,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
       title.textContent = symbol;
       summary.innerHTML = '';
       body.innerHTML = '<div class="mv-unavail">Analysing…</div>';
+      if (free) {
+        curTv = null;
+        ['mvSymbolActions', 'mvQuantOut', 'mvPredOut'].forEach(function(id) { var e = document.getElementById(id); if (e) { e.style.display = id === 'mvSymbolActions' ? 'none' : ''; if (id !== 'mvSymbolActions') e.innerHTML = ''; } });
+      }
       resultCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       if (btn) btn.disabled = true;
       fetch('/api/dashboard/analyse?symbol=' + encodeURIComponent(symbol) + (free ? '&free=1' : '')).then(function(r) { return r.json(); }).then(function(d) {
@@ -22889,11 +23189,76 @@ HTML_PAGE = r"""<!DOCTYPE html>
         html += '</tbody></table>';
         html += renderDsse(d.dsse);
         body.innerHTML = html;
+        if (free && d.tvSymbol) { curTv = d.tvSymbol; document.getElementById('mvSymbolActions').style.display = ''; }
       }).catch(function() {
         if (btn) btn.disabled = false;
         body.innerHTML = '<div class="mv-unavail">Network error.</div>';
       });
     }
+
+    // ---- Symbol tab: Quant + Predictive analysis (below DSSE, stacked in that order) ----
+    var curTv = null;
+    function n2(v, d) { return (v == null || isNaN(v)) ? '—' : Number(v).toFixed(d == null ? 2 : d); }
+    function renderQuant(d) {
+      var rows = [['Bars','bars',0],['Mean ret %','mean',3,100],['Std %','std',3,100],['Skew','skew',2],['Ex. kurt','kurt',2],
+                  ['Up bars %','upPct',1],['Autocorr(1)','autocorr1',2],['Hurst','hurst',2],['Z vs SMA20','z20',2],['Boll %B','pctB',0],
+                  ['Trend R²','r2',2],['Slope %/bar','slopePct',3],['Vol pctile','volPct',0],['VaR95 %','var95',2],['Max DD %','maxDD',1],
+                  ['1σ next-bar','move1sd',2]];
+      var h = '<div class="mv-lbl" style="margin-bottom:6px">QUANT ANALYSIS — ' + esc(d.tvSymbol) + '</div>' +
+              '<table class="mv-tf-table"><thead><tr><th>Metric</th>';
+      TF_ORDER.forEach(function(tf) { h += '<th>' + TF_LABEL[tf] + '</th>'; });
+      h += '</tr></thead><tbody>';
+      rows.forEach(function(r) {
+        h += '<tr><td><b>' + r[0] + '</b></td>';
+        TF_ORDER.forEach(function(tf) {
+          var t = d.timeframes[tf];
+          var v = t ? t[r[1]] : null;
+          if (v != null && r[3]) v = v * r[3];
+          h += '<td>' + (v == null ? '—' : n2(v, r[2])) + '</td>';
+        });
+        h += '</tr>';
+      });
+      h += '</tbody></table><ul style="margin:8px 0 4px 18px;padding:0;font-size:12px;color:#5b5648;line-height:1.5">' +
+           (d.summary || []).map(function(c) { return '<li>' + esc(c) + '</li>'; }).join('') + '</ul>' +
+           '<div style="font-size:11px;color:#8a8474">Hurst &gt;0.55 trending, &lt;0.45 mean-reverting. Stats use the last ~300 bars of each timeframe.</div>';
+      return h;
+    }
+    function renderPred(d) {
+      var h = '<div class="mv-lbl" style="margin-bottom:6px">PREDICTIVE ANALYSIS — ' + esc(d.tvSymbol) + '</div>';
+      d.rows.forEach(function(r) {
+        var p = r.pred;
+        if (!p) { h += '<div class="mv-sum-box" style="margin-bottom:8px"><div class="mv-lbl">NEXT ' + esc(r.label).toUpperCase() + '</div>not enough history</div>'; return; }
+        var col = p.direction === 'UP' ? '#1a7f4b' : (p.direction === 'DOWN' ? '#c0392b' : '#8a8474');
+        var low = p.reliability === 'LOW';
+        h += '<div class="mv-sum-box ' + (p.direction === 'UP' ? 'buy' : (p.direction === 'DOWN' ? 'short' : '')) + '" style="margin-bottom:8px;white-space:normal' + (low ? ';opacity:.8' : '') + '">' +
+          '<div class="mv-lbl">NEXT ' + esc(r.label).toUpperCase() + '</div>' +
+          '<div style="font-size:15px;font-weight:700;color:' + col + '">' + p.direction + ' <span style="font-size:12px;font-weight:400;color:#5b5648">· P(up) ' + n2(p.probUp, 1) + '%</span></div>' +
+          '<div style="font-size:12px;color:#5b5648;line-height:1.5;margin-top:3px">' +
+            'Now ' + n2(p.last) + ' → expected ' + n2(p.expectedPrice) + ' (' + (p.expectedMovePct >= 0 ? '+' : '') + n2(p.expectedMovePct, 3) + '%)<br>' +
+            '1σ range ' + n2(p.rangeLow) + ' – ' + n2(p.rangeHigh) + ' (±' + n2(p.sigmaPct, 2) + '%)<br>' +
+            'Model hit-rate ' + (p.backtestAcc != null ? n2(p.backtestAcc, 1) + '%' : 'n/a') + ' over ' + p.backtestCalls + ' past calls (always-guess-majority: ' +
+              (p.naiveAcc != null ? n2(p.naiveAcc, 1) + '%' : 'n/a') + ') · reliability <b>' + p.reliability + '</b>' +
+            (low ? ' — no proven edge here, treat as a lean not a signal' : '') +
+          '</div></div>';
+      });
+      h += '<div style="font-size:11px;color:#8a8474">' + esc(d.note) + '</div>';
+      return h;
+    }
+    function runExtra(kind, btn) {
+      var out = document.getElementById(kind === 'quant' ? 'mvQuantOut' : 'mvPredOut');
+      if (!curTv) { out.innerHTML = '<div class="mv-unavail">Run Analyse first.</div>'; return; }
+      out.innerHTML = '<div class="mv-unavail">' + (kind === 'quant' ? 'Running quant analysis…' : 'Building predictions…') + ' (fetches 5 timeframes, can take ~15s)</div>';
+      btn.disabled = true;
+      fetch('/api/dashboard/' + (kind === 'quant' ? 'quant' : 'predict') + '?tv=' + encodeURIComponent(curTv))
+        .then(function(r) { return r.json(); }).then(function(d) {
+          btn.disabled = false;
+          if (!d || !d.success) { out.innerHTML = '<div class="mv-unavail">' + esc((d && d.error) || 'Failed') + '</div>'; return; }
+          out.innerHTML = kind === 'quant' ? renderQuant(d) : renderPred(d);
+        }).catch(function() { btn.disabled = false; out.innerHTML = '<div class="mv-unavail">Network error.</div>'; });
+    }
+    var qBtn = document.getElementById('mvQuantBtn'), pBtn = document.getElementById('mvPredBtn');
+    if (qBtn) qBtn.addEventListener('click', function() { runExtra('quant', qBtn); });
+    if (pBtn) pBtn.addEventListener('click', function() { runExtra('pred', pBtn); });
 
     // ---- Symbol tab: free-text ticker -> same multi-timeframe read ----
     var symInput = document.getElementById('mvSymbolInput'), symGo = document.getElementById('mvSymbolGo');
