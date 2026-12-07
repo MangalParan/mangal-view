@@ -2093,6 +2093,23 @@ def _tv_screener_for(tv_symbol):
     if pre in ('NASDAQ', 'NYSE', 'AMEX', 'CBOE'):                      return 'america'
     return 'global'
 
+import threading as _thr_dd
+_DD_LOCKS = {}
+_DD_LOCKS_GUARD = _thr_dd.Lock()
+
+def _dd_lock(key):
+    """One lock per key so parallel analyses asking for the same TradingView data share
+    a single fetch (the second caller waits, then hits the cache)."""
+    with _DD_LOCKS_GUARD:
+        lk = _DD_LOCKS.get(key)
+        if lk is None:
+            lk = _DD_LOCKS[key] = _thr_dd.Lock()
+        return lk
+
+def _tv_fetch_ta(tv_symbol, interval):
+    with _dd_lock(('ta', tv_symbol, interval)):
+        return _tv_fetch_ta_nolock(tv_symbol, interval)
+
 def _tv_default_symbol(broker, symbol, exchange):
     s = (symbol or '').upper().strip()
     if not s: return ''
@@ -2106,7 +2123,7 @@ def _tv_default_symbol(broker, symbol, exchange):
         return 'FX:' + s
     return s
 
-def _tv_fetch_ta(tv_symbol, interval):
+def _tv_fetch_ta_nolock(tv_symbol, interval):
     """TradingView Technical Analysis for a symbol+interval via the public scanner.
     Returns a dict (rating + indicators) or None on any failure. Cached _TV_TA_TTL s."""
     if not tv_symbol: return None
@@ -4617,7 +4634,7 @@ def _dash_local_adx(candles, period=14):
 _DASH_TF_ANALYSIS_CACHE = {}   # {(tv_symbol, interval): {'ts': float, 'data': {...}}}
 _DASH_TF_ANALYSIS_TTL = 60
 
-def _dash_tf_analysis(tv_symbol, interval):
+def _dash_tf_analysis_impl(tv_symbol, interval):
     """One timeframe's deterministic read for the Stocks & Index tab: trend
     bias, nearest support/resistance (swing-pivot fractals), SuperTrend(10,3)
     direction, EMA 5/13 cross state, and a volume-delta order-flow proxy —
@@ -4630,7 +4647,7 @@ def _dash_tf_analysis(tv_symbol, interval):
     if cached and (now - cached['ts']) < _DASH_TF_ANALYSIS_TTL:
         return cached['data']
     try:
-        candles = _dash_fetch_candles(interval, tv_symbol)
+        candles = _dash_candles(tv_symbol, interval)
     except Exception:
         candles = None
     if not candles or len(candles) < 30:
@@ -4759,6 +4776,10 @@ def _dash_tf_analysis(tv_symbol, interval):
     }
     _DASH_TF_ANALYSIS_CACHE[key] = {'ts': now, 'data': data}
     return data
+
+def _dash_tf_analysis(tv_symbol, interval):
+    with _dd_lock(('tf', tv_symbol, interval)):
+        return _dash_tf_analysis_impl(tv_symbol, interval)
 
 @app.route('/api/dashboard/universe', methods=['GET'])
 @login_required
@@ -5015,18 +5036,19 @@ _DASH_CANDLE_CACHE = {}   # {(tv_symbol, interval): (ts, candles)}
 
 def _dash_candles(tv_symbol, interval):
     key = (tv_symbol, interval)
-    now = _zd_time.time()
-    ent = _DASH_CANDLE_CACHE.get(key)
-    if ent and now - ent[0] < 60:
-        return ent[1]
-    try:
-        c = _dash_fetch_candles(interval, tv_symbol)
-    except Exception:
-        c = None
-    c = c or []
-    if c:
-        _DASH_CANDLE_CACHE[key] = (now, c)
-    return c
+    with _dd_lock(('c',) + key):
+        now = _zd_time.time()
+        ent = _DASH_CANDLE_CACHE.get(key)
+        if ent and now - ent[0] < 60:
+            return ent[1]
+        try:
+            c = _dash_fetch_candles(interval, tv_symbol)
+        except Exception:
+            c = None
+        c = c or []
+        if c:
+            _DASH_CANDLE_CACHE[key] = (now, c)
+        return c
 
 def _dash_candles_all(tv_symbol):
     from concurrent.futures import ThreadPoolExecutor as _TPE
@@ -6154,6 +6176,487 @@ def dashboard_orderflow():
         return jsonify({'success': False, 'error': 'This feed carries no volume for ' + tv + ', so order flow cannot be computed.'})
     r.update({'success': True, 'tvSymbol': tv})
     return jsonify(r)
+
+# --- Symbol tab: Trade plan — fuses Overall (timeframes+DSSE+quant+predictive), Identify
+# algorithm, Sentiment and Order flow into one actionable plan (deterministic, no Claude). ---
+def _dash_tradeplan(tv, overall=None, algo=None, sent=None, flow=None):
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+    jobs = {}
+    with _TPE(max_workers=4) as ex:
+        if overall is None: jobs['overall'] = ex.submit(_dash_overall, tv)
+        if algo is None:    jobs['algo'] = ex.submit(_dash_identify_algo, tv)
+        if sent is None:    jobs['sent'] = ex.submit(_dash_sentiment, tv)
+        if flow is None:    jobs['flow'] = ex.submit(_dash_orderflow, tv)
+        got = {k: f.result() for k, f in jobs.items()}
+    overall = got.get('overall', overall); algo = got.get('algo', algo)
+    sent = got.get('sent', sent); flow = got.get('flow', flow)
+    if flow is not None and flow.get('noVolume'):
+        flow = None
+    if not overall:
+        return None
+
+    comps = {}
+    comps['overall'] = (overall['score'], 0.50, 'Overall (timeframes + DSSE + quant + predictive)')
+    if flow: comps['flow'] = (flow['score'], 0.25, 'Order flow')
+    if sent: comps['sent'] = (sent['score'], 0.15, 'Sentiment')
+    if algo: comps['algo'] = (max(-1.0, min(1.0, algo['biasScore'] * 1.5)), 0.10, 'Algorithm behaviour (' + algo['name'].split(' (')[0] + ')')
+    wsum = sum(w for _, w, _ in comps.values())
+    final = sum(s * w for s, w, _ in comps.values()) / wsum
+    side_dir = 'LONG' if final >= 0.2 else ('SHORT' if final <= -0.2 else None)
+    sgn = 1 if final > 0 else -1
+    n = len(comps)
+    agree = sum(1 for s, _, _ in comps.values() if abs(s) > 0.1 and (s > 0) == (final > 0))
+    need = 3 if n >= 4 else 2
+    if side_dir and agree < need:
+        side_dir = None
+    conviction = int(round(min(1.0, abs(final) / 0.5) * 100 * (agree / n)))
+
+    from concurrent.futures import ThreadPoolExecutor as _TPE2
+    with _TPE2(max_workers=5) as ex:
+        out = {tf: f.result() for tf, f in {tf: ex.submit(_dash_tf_analysis, tv, tf) for tf in _DASH_ANALYSIS_TF}.items()}
+    last = next((out[t]['lastPrice'] for t in ('5m', '15m', '30m', '1h', '1d') if out.get(t)), None)
+    q1 = _dash_quant_tf(_dash_candles(tv, '1d'))
+    h1 = out.get('1h') or out.get('1d') or {}
+    refrow = None
+    if flow:
+        rows = {r['tf']: r for r in flow['rows'] if not r.get('noVolume')}
+        refrow = rows.get('1h') or rows.get('15m')
+
+    plan = None; refined = ''
+    if side_dir:
+        dsse = _dash_dsse(out, force_dir=side_dir)
+        plan = dict(dsse['plan']) if dsse and dsse.get('plan') else None
+        if plan:
+            sg = 1 if side_dir == 'LONG' else -1
+            atr = (out.get('15m') or out.get('1h') or {}).get('atr') or plan['risk'] / 1.5
+            # refine a market entry to the volume point of control when it is a sensible pullback level
+            if refrow and plan['entryType'].startswith('MARKET'):
+                gap = (last - refrow['poc']) * sg
+                if 0.3 * atr <= gap <= 1.5 * atr:
+                    entry = round(refrow['poc'], 2)
+                    sl = plan['sl']
+                    if (entry - sl) * sg < 0.5 * atr:
+                        sl = round(entry - sg * 0.75 * atr, 2)
+                    r = abs(entry - sl)
+                    plan.update({'entry': entry, 'sl': round(sl, 2), 'risk': round(r, 2), 'tp1': round(entry + sg * 1.5 * r, 2),
+                                 'tp2': round(entry + sg * 3.0 * r, 2), 'entryType': 'LIMIT at volume POC %.2f (pullback entry)' % entry})
+                    refined = 'Entry moved from market to the volume point of control %.2f (%.1f ATR away) for a better risk/reward; skip the trade if price runs without pulling back.' % (entry, gap / atr)
+            if q1 and q1.get('volPct') is not None:
+                mult = 1.25 if q1['volPct'] >= 80 else (0.85 if q1['volPct'] <= 20 else 1.0)
+                if mult != 1.0:
+                    r = plan['risk'] * mult
+                    plan.update({'risk': round(r, 2), 'sl': round(plan['entry'] - sg * r, 2), 'tp1': round(plan['entry'] + sg * 1.5 * r, 2),
+                                 'tp2': round(plan['entry'] + sg * 3.0 * r, 2), 'volAdj': mult})
+            plan['action'] = side_dir
+            plan['zone'] = [round(plan['entry'] - 0.15 * atr, 2), round(plan['entry'] + 0.15 * atr, 2)]
+            plan['rr1'], plan['rr2'] = 1.5, 3.0
+
+    # ---- horizon ----
+    horizon = None
+    if plan:
+        d1, hh = out.get('1d'), out.get('1h')
+        want = 'bullish' if side_dir == 'LONG' else 'bearish'
+        al = d1 and hh and d1.get('superTrend') and hh.get('superTrend') and d1['superTrend']['direction'] == want and hh['superTrend']['direction'] == want
+        horizon = ('Swing (1-5 days): the 1D and 1H SuperTrends both agree with the trade - hold while the 1D SuperTrend stays %s.' % want) if al else \
+                  'Intraday / short swing (hours to 1-2 days): higher timeframes are not fully aligned, so plan to exit by the end of the session if TP1 is not reached.'
+
+    # ---- checklist ----
+    chk = []
+    def verdict(s):
+        if side_dir is None: return 'neutral' if abs(s) < 0.1 else ('bullish' if s > 0 else 'bearish')
+        if abs(s) <= 0.15: return 'neutral'
+        return 'supports' if (s > 0) == (side_dir == 'LONG') else 'against'
+    cm = overall.get('components', {})
+    for key, label in (('mtf', 'Multi-timeframe + DSSE'), ('quant', 'Quant'), ('pred', 'Predictive')):
+        if key in cm: chk.append({'name': label, 'score': cm[key], 'verdict': verdict(cm[key])})
+    if algo: chk.append({'name': 'Algorithm: ' + algo['name'].split(' (')[0], 'score': algo['biasScore'], 'verdict': verdict(algo['biasScore'])})
+    if sent: chk.append({'name': 'Sentiment (%s)' % sent['label'].title(), 'score': sent['score'], 'verdict': verdict(sent['score'])})
+    if flow: chk.append({'name': 'Order flow (%s)' % flow['control'].title(), 'score': flow['score'], 'verdict': verdict(flow['score'])})
+
+    # ---- commentary ----
+    C = []
+    if side_dir:
+        C.append({'title': 'Decision', 'text': '%s with %d%% conviction - blended score %+.2f across %d models, %d of %d agree on direction (weights: overall 50%%, order flow 25%%, sentiment 15%%, algorithm 10%%).' % (
+            side_dir, conviction, final, n, agree, n)})
+    else:
+        C.append({'title': 'Decision', 'text': 'NO TRADE - blended score %+.2f with only %d of %d models agreeing on a direction. A trade needs a score beyond +/-0.20 and at least %d agreeing models.' % (final, agree, n, need)})
+    sup_ = [c['name'] for c in chk if c['verdict'] == 'supports' or (side_dir is None and c['verdict'] == 'bullish')]
+    opp_ = [c['name'] for c in chk if c['verdict'] == 'against' or (side_dir is None and c['verdict'] == 'bearish')]
+    C.append({'title': 'Why' if side_dir else 'What is mixed', 'text': ('Supporting: ' + (', '.join(sup_) or 'none') + '. Against: ' + (', '.join(opp_) or 'none') + '.')})
+    if plan:
+        C.append({'title': 'Entry', 'text': '%s - %s. Entry zone %.2f-%.2f. %s%s' % (side_dir, plan['entryType'], plan['zone'][0], plan['zone'][1],
+                  ('Only enter if the 5m/15m candle closes back in the trade direction (confirmation). ' if 'LIMIT' in plan['entryType'] else 'Prefer a close in the trade direction on the 5m before clicking. '), refined)})
+        risk_pct = plan['risk'] / plan['entry'] * 100
+        C.append({'title': 'Stop loss & targets', 'text': 'Stop %.2f (risk %.2f = %.2f%% of price). TP1 %.2f (1.5R), TP2 %.2f (3R). %s%s' % (
+            plan['sl'], plan['risk'], risk_pct, plan['tp1'], plan['tp2'],
+            ('Stop distance scaled x%.2f because 1D volatility is at the %sth percentile. ' % (plan['volAdj'], q1['volPct'])) if plan.get('volAdj') else '',
+            ('Nearest %s %.2f lies inside TP1 - expect a reaction there. ' % ('resistance' if side_dir == 'LONG' else 'support', h1.get('resistance' if side_dir == 'LONG' else 'support'))) if (h1.get('resistance' if side_dir == 'LONG' else 'support') and ((side_dir == 'LONG' and h1['resistance'] < plan['tp1']) or (side_dir == 'SHORT' and h1['support'] > plan['tp1']))) else '')})
+        C.append({'title': 'Position sizing', 'text': 'Quantity = (capital x risk %%) / stop distance. Risking 1%% of capital: per 100,000 of capital, risk amount 1,000 / %.2f = %d units. Never risk more than you can afford to lose on one trade.' % (plan['risk'], int(1000 // plan['risk']) if plan['risk'] else 0)})
+        C.append({'title': 'Trade management', 'text': 'At TP1 book ~50%% and move the stop to entry (break-even). Trail the remainder under the %s SuperTrend / last swing and exit at TP2 or on a SuperTrend flip. Time stop: if price has not moved 0.5R in your favour within ~10 bars of the 15m chart, reduce or exit.' % ('15m' if out.get('15m') else '1H')})
+        C.append({'title': 'Horizon', 'text': horizon})
+        inv = 'a close %s %.2f' % ('below' if side_dir == 'LONG' else 'above', plan['sl'])
+        C.append({'title': 'Invalidation', 'text': 'The plan is void on %s, or if the 1D SuperTrend flips against the trade%s.' % (
+            inv, (' or order flow turns decisively %s' % ('to sellers' if side_dir == 'LONG' else 'to buyers')) if flow else '')})
+    else:
+        lv = []
+        if h1.get('resistance'): lv.append('a decisive close above %.2f (1H resistance) turns the picture bullish' % h1['resistance'])
+        if h1.get('support'): lv.append('a close below %.2f (1H support) turns it bearish' % h1['support'])
+        if refrow: lv.append('volume point of control %.2f is the pivot - acceptance above/below it shows who is in control' % refrow['poc'])
+        C.append({'title': 'What to wait for', 'text': ('; '.join(lv).capitalize() + '. ') if lv else 'Wait for the models to align. ' + 'Re-run the analysis after the next 1H candle closes.'})
+    risks = []
+    pr = overall.get('comments') or []
+    if any('no proven statistical edge' in (c.get('text') or '') for c in pr):
+        risks.append('several predictive horizons have no proven statistical edge, so the call leans on trend and order-flow evidence')
+    if q1 and q1.get('kurt') is not None and q1['kurt'] > 3:
+        risks.append('fat-tailed returns (excess kurtosis %.1f) - gaps and outsized moves can jump the stop' % q1['kurt'])
+    if sent and 'news' not in sent.get('components', {}):
+        risks.append('no headline data was scored, so sentiment rests on technicals only')
+    if opp_ and side_dir:
+        risks.append('models disagreeing with the trade: ' + ', '.join(opp_))
+    if risks:
+        C.append({'title': 'Risks to the plan', 'text': '; '.join(risks).capitalize() + '.'})
+    C.append({'title': 'Caveat', 'text': 'Rule-based synthesis of TradingView data for education, not financial advice. Markets can gap through stops. Confirm the levels on your own chart before trading.'})
+    return {'direction': side_dir or 'NO TRADE', 'conviction': conviction, 'score': round(final, 3), 'agree': agree, 'models': n,
+            'components': [{'name': lbl, 'score': round(s, 3), 'weight': w} for s, w, lbl in comps.values()],
+            'plan': plan, 'horizon': horizon, 'checklist': chk, 'last': last, 'comments': C}
+
+@app.route('/api/dashboard/tradeplan', methods=['GET'])
+@login_required
+def dashboard_tradeplan():
+    import re as _re
+    tv = (request.args.get('tv') or '').strip().upper()
+    if not _re.fullmatch(_DASH_TV_SYM_RE, tv):
+        return jsonify({'success': False, 'error': 'Run Analyse first'}), 400
+    try:
+        r = _dash_tradeplan(tv)
+    except Exception as e:
+        return jsonify({'success': False, 'error': 'Trade plan failed: ' + str(e)[:200]}), 500
+    if not r:
+        return jsonify({'success': False, 'error': 'No data available for ' + tv}), 502
+    r.update({'success': True, 'tvSymbol': tv})
+    return jsonify(r)
+
+# --- Symbol tab: "Download PDF" — runs every analysis and renders one PDF. Dependency-free
+# PDF 1.4 writer (base-14 Helvetica/Courier, WinAnsi) so nothing new is needed in requirements. ---
+_PDF_HELV = {' ': 278, '!': 278, '"': 355, '#': 556, '$': 556, '%': 889, '&': 667, "'": 191, '(': 333, ')': 333, '*': 389, '+': 584, ',': 278,
+             '-': 333, '.': 278, '/': 278, ':': 278, ';': 278, '<': 584, '=': 584, '>': 584, '?': 556, '@': 1015, '[': 278, '\\': 278, ']': 278,
+             '^': 469, '_': 556, '`': 333, '{': 334, '|': 260, '}': 334, '~': 584}
+for _c, _w in zip('ABCDEFGHIJKLMNOPQRSTUVWXYZ', (667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611)):
+    _PDF_HELV[_c] = _w
+for _c, _w in zip('abcdefghijklmnopqrstuvwxyz', (556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500)):
+    _PDF_HELV[_c] = _w
+for _c in '0123456789':
+    _PDF_HELV[_c] = 556
+_PDF_TRANS = {'σ': 'sigma', 'Σ': 'Sum', '→': '->', '≈': '~', '−': '-', '▲': '^', '▼': 'v', '≥': '>=', '≤': '<=',
+              '✓': 'OK', '✔': 'OK', '✘': 'X', '₹': 'Rs ', 'Δ': 'Delta', '↑': '^', '↓': 'v', '²': '2', '‑': '-',
+              '–': '-', '—': '-', '‘': "'", '’': "'", '“': '"', '”': '"', '…': '...', '·': '-', '•': '-', '×': 'x'}
+
+def _pdf_clean(s):
+    s = '' if s is None else str(s)
+    for k, v in _PDF_TRANS.items():
+        s = s.replace(k, v)
+    return s.encode('latin-1', 'replace').decode('latin-1')
+
+class _MiniPdf:
+    W, H, M = 595.28, 841.89, 40.0
+    def __init__(self, title, subtitle):
+        self.title, self.subtitle = title, subtitle
+        self.pages = []
+        self._new_page()
+
+    def _new_page(self):
+        self.ops = []
+        self.pages.append(self.ops)
+        self.y = self.H - self.M
+
+    def _esc(self, s):
+        return _pdf_clean(s).replace('\\', '\\\\').replace('(', '\\(').replace(')', '\\)')
+
+    def _tw(self, s, size, bold=False):
+        return sum(_PDF_HELV.get(ch, 556) for ch in s) * size / 1000.0 * (1.07 if bold else 1.0)
+
+    def _put(self, x, y, s, font='F1', size=9, rgb=(0.12, 0.11, 0.09)):
+        self.ops.append('BT /%s %.2f Tf %.3f %.3f %.3f rg %.2f %.2f Td (%s) Tj ET' % (font, size, rgb[0], rgb[1], rgb[2], x, y, self._esc(s)))
+
+    def _need(self, h):
+        if self.y - h < self.M + 18:
+            self._new_page()
+
+    def space(self, h=6):
+        self.y -= h
+
+    def heading(self, text, rgb=(0.10, 0.10, 0.10)):
+        self._need(40)
+        self.y -= 8
+        self.ops.append('0.93 0.91 0.86 rg %.2f %.2f %.2f 18 re f' % (self.M, self.y - 5, self.W - 2 * self.M))
+        self._put(self.M + 6, self.y, _pdf_clean(text), 'F2', 11, rgb)
+        self.y -= 20
+
+    def sub(self, text, rgb=(0.35, 0.33, 0.28)):
+        self._need(22)
+        self._put(self.M, self.y, text, 'F2', 9, rgb)
+        self.y -= 13
+
+    def wrap(self, text, size, width, bold=False):
+        words = _pdf_clean(text).split()
+        lines, cur = [], ''
+        for w in words:
+            t = (cur + ' ' + w).strip()
+            if self._tw(t, size, bold) <= width or not cur:
+                cur = t
+            else:
+                lines.append(cur); cur = w
+        if cur:
+            lines.append(cur)
+        return lines or ['']
+
+    def para(self, text, size=9, rgb=(0.12, 0.11, 0.09), indent=0.0, bold=False, label=None):
+        width = self.W - 2 * self.M - indent
+        if label:
+            text = label + ': ' + _pdf_clean(text)
+        for i, ln in enumerate(self.wrap(text, size, width, bold)):
+            self._need(size + 4)
+            if label and i == 0 and ': ' in ln:
+                lab, rest = ln.split(': ', 1)
+                self._put(self.M + indent, self.y, lab + ':', 'F2', size, rgb)
+                self._put(self.M + indent + self._tw(lab + ': ', size, True), self.y, rest, 'F1', size, rgb)
+            else:
+                self._put(self.M + indent, self.y, ln, 'F2' if bold else 'F1', size, rgb)
+            self.y -= size + 3.2
+        self.y -= 2
+
+    def bullets(self, items, size=8.6):
+        for it in items:
+            lines = self.wrap(it, size, self.W - 2 * self.M - 12)
+            for i, ln in enumerate(lines):
+                self._need(size + 4)
+                if i == 0:
+                    self._put(self.M + 2, self.y, '-', 'F1', size)
+                self._put(self.M + 12, self.y, ln, 'F1', size)
+                self.y -= size + 3
+        self.y -= 2
+
+    def kv(self, pairs, size=9):
+        """pairs: [(label, value)] rendered two per row"""
+        colw = (self.W - 2 * self.M) / 2.0
+        for i in range(0, len(pairs), 2):
+            self._need(size + 6)
+            for j, (k, v) in enumerate(pairs[i:i + 2]):
+                x = self.M + j * colw
+                self._put(x, self.y, k + ':', 'F2', size, (0.35, 0.33, 0.28))
+                self._put(x + self._tw(k + ': ', size, True) + 2, self.y, v, 'F1', size)
+            self.y -= size + 5
+
+    def mono(self, header, rows, size=6.4):
+        """fixed-width table in Courier so columns align exactly"""
+        for ln, bold in [(header, True)] + [(r, False) for r in rows]:
+            self._need(size + 4)
+            self._put(self.M, self.y, ln, 'F3', size, (0.10, 0.10, 0.10) if not bold else (0.35, 0.33, 0.28))
+            self.y -= size + 2.6
+        self.y -= 4
+
+    def build(self):
+        n = len(self.pages)
+        objs = []
+        def add(b): objs.append(b); return len(objs)
+        add(b'<< /Type /Catalog /Pages 2 0 R >>')
+        add(None)   # pages placeholder (obj 2)
+        add(b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>')
+        add(b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>')
+        add(b'<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>')
+        kids = []
+        for i, ops in enumerate(self.pages):
+            foot = ('BT /F1 7 Tf 0.5 0.5 0.5 rg %.2f 24 Td (%s) Tj ET BT /F1 7 Tf 0.5 0.5 0.5 rg %.2f 24 Td (Page %d of %d) Tj ET' % (
+                self.M, self._esc(self.title + ' - rule-based analysis for education, not financial advice'), self.W - self.M - 46, i + 1, n))
+            body = ('\n'.join(ops) + '\n' + foot).encode('latin-1', 'replace')
+            cid = add(b'<< /Length %d >>\nstream\n' % len(body) + body + b'\nendstream')
+            pid = add(('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %.2f %.2f] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> /Contents %d 0 R >>' % (self.W, self.H, cid)).encode())
+            kids.append(pid)
+        objs[1] = ('<< /Type /Pages /Kids [%s] /Count %d >>' % (' '.join('%d 0 R' % k for k in kids), len(kids))).encode()
+        out = bytearray(b'%PDF-1.4\n')
+        offs = []
+        for i, o in enumerate(objs):
+            offs.append(len(out))
+            out += ('%d 0 obj\n' % (i + 1)).encode() + o + b'\nendobj\n'
+        xr = len(out)
+        out += ('xref\n0 %d\n0000000000 65535 f \n' % (len(objs) + 1)).encode()
+        for o in offs:
+            out += ('%010d 00000 n \n' % o).encode()
+        out += ('trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF' % (len(objs) + 1, xr)).encode()
+        return bytes(out)
+
+def _pf(v, d=2):
+    return '-' if v is None else ('%.*f' % (d, v))
+
+def _dash_report_pdf(tv):
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+    # ---- run everything (candles / per-TF reads are cached for 60s, so the repeats are cheap) ----
+    with _TPE(max_workers=5) as ex:
+        f_out = {tf: ex.submit(_dash_tf_analysis, tv, tf) for tf in _DASH_ANALYSIS_TF}
+        f_cdl = ex.submit(_dash_candles_all, tv)
+        f_ov = ex.submit(_dash_overall, tv)
+        f_al = ex.submit(_dash_identify_algo, tv)
+        f_se = ex.submit(_dash_sentiment, tv)
+        f_fl = ex.submit(_dash_orderflow, tv)
+        out = {tf: f.result() for tf, f in f_out.items()}
+        cdl = f_cdl.result(); ov = f_ov.result(); al = f_al.result(); se = f_se.result(); fl = f_fl.result()
+    if not any(out.values()):
+        return None
+    tp = _dash_tradeplan(tv, overall=ov, algo=al, sent=se, flow=fl)
+    dsse = _dash_dsse(out)
+    entry, _side = _dash_entry_side(out)
+    quant = {tf: _dash_quant_tf(cdl.get(tf)) for tf in _DASH_ANALYSIS_TF}
+    qsum, qbias = _dash_quant_summary(quant), _dash_quant_bias(quant)
+    preds = []
+    for tf, lbl in _PRED_HORIZONS:
+        try: preds.append((lbl, _dash_predict_tf(cdl.get(tf))))
+        except Exception: preds.append((lbl, None))
+    now_ist = _tg_now_ist().strftime('%d %b %Y %H:%M IST')
+    pdf = _MiniPdf('Market Analysis Report', tv)
+    GREEN, RED, GREY = (0.10, 0.50, 0.29), (0.75, 0.22, 0.17), (0.45, 0.43, 0.38)
+    colr = lambda t: GREEN if ('LONG' in t or 'BULL' in t or 'BUYERS' in t) else (RED if ('SHORT' in t or 'BEAR' in t or 'SELLERS' in t) else GREY)
+
+    pdf._put(pdf.M, pdf.y, 'Market Analysis Report', 'F2', 20); pdf.y -= 24
+    pdf._put(pdf.M, pdf.y, tv, 'F2', 14, (0.35, 0.33, 0.28)); pdf.y -= 16
+    pdf.para('Generated %s  |  Last price %s  |  Timeframes 1D, 1H, 30m, 15m, 5m' % (now_ist, _pf(entry)), 8.5, GREY)
+
+    # 1) trade plan
+    pdf.heading('1. Trade plan (all analyses combined)')
+    if tp:
+        pdf._need(26)
+        pdf._put(pdf.M, pdf.y, tp['direction'], 'F2', 16, colr(tp['direction']))
+        pdf._put(pdf.M + 120, pdf.y, 'conviction %d%%  |  blended score %+.2f  |  %d of %d models agree' % (tp['conviction'], tp['score'], tp['agree'], tp['models']), 'F1', 9, GREY)
+        pdf.y -= 20
+        if tp['plan']:
+            p = tp['plan']
+            pdf.kv([('Entry', _pf(p['entry'])), ('Entry zone', '%s - %s' % (_pf(p['zone'][0]), _pf(p['zone'][1]))), ('Stop loss', _pf(p['sl'])),
+                    ('TP1 (1.5R)', _pf(p['tp1'])), ('TP2 (3R)', _pf(p['tp2'])), ('Risk per unit', _pf(p['risk'])), ('Order type', p['entryType'])], 9)
+            if tp.get('horizon'): pdf.para(tp['horizon'], 8.6, label='Horizon')
+        pdf.sub('Confluence checklist')
+        pdf.mono('%-40s %8s  %s' % ('Model', 'Score', 'Verdict vs plan'), ['%-40s %+8.2f  %s' % (c['name'][:40], c['score'], c['verdict']) for c in tp['checklist']], 7)
+        for c in tp['comments']:
+            pdf.para(c['text'], 8.8, label=c['title'])
+
+    # 2) multi-timeframe + DSSE
+    pdf.heading('2. Multi-timeframe analysis')
+    hdr = '%-3s %-5s %9s %9s %-18s %-11s %5s %5s %9s %9s %4s %-8s %9s' % ('TF', 'Bias', 'Support', 'Resist', 'SuperTrend', 'EMA 5/13', 'RSI', 'ADX', 'SMA50', 'SMA200', 'Tech', 'OrdFlow', 'VWAP')
+    rows = []
+    for tf in _DASH_ANALYSIS_TF:
+        r = out.get(tf)
+        if not r:
+            rows.append('%-3s no data' % tf.upper()); continue
+        st = ('%s %s' % (r['superTrend']['direction'][:4], _pf(r['superTrend']['value']))) if r.get('superTrend') else '-'
+        ec = ('%s %s' % (r['emaCross']['state'][:4], ('%db' % r['emaCross']['crossedBarsAgo']) if r['emaCross'].get('crossedBarsAgo') is not None else '')) if r.get('emaCross') else '-'
+        rows.append('%-3s %-5s %9s %9s %-18s %-11s %5s %5s %9s %9s %4s %-8s %9s' % (tf.upper(), r['trendBias'], _pf(r['support']), _pf(r['resistance']), st, ec, _pf(r['rsi'], 1), _pf(r['adx'], 1),
+                    _pf(r['sma50']), _pf(r['sma200']), '-' if r['technicalScore'] is None else r['technicalScore'], r['orderFlow'].split(' ')[0][:8], _pf(r.get('vwap'))))
+    pdf.mono(hdr, rows, 6.2)
+    if dsse:
+        pdf.sub('DSSE - Direction / Structure / Setup / Entry')
+        pdf._need(18)
+        pdf._put(pdf.M, pdf.y, 'Direction: ' + dsse['direction'], 'F2', 10, colr(dsse['direction'])); pdf.y -= 14
+        pdf.para(dsse['structure'], 8.8, label='Structure')
+        pdf.para(dsse['setup'], 8.8, label='Setup')
+        if dsse.get('plan'):
+            p = dsse['plan']
+            pdf.para('%s - %s | Entry %s | SL %s | TP1 %s | TP2 %s' % (p['action'], p['entryType'], _pf(p['entry']), _pf(p['sl']), _pf(p['tp1']), _pf(p['tp2'])), 8.8, label='Entry')
+        pdf.bullets(dsse['comments'])
+
+    # 3) quant
+    pdf.heading('3. Quant analysis')
+    metrics = [('Bars', 'bars', 0, 1), ('Mean ret %', 'mean', 3, 100), ('Std %', 'std', 3, 100), ('Skew', 'skew', 2, 1), ('Ex.kurtosis', 'kurt', 2, 1), ('Up bars %', 'upPct', 1, 1),
+               ('Autocorr(1)', 'autocorr1', 2, 1), ('Hurst', 'hurst', 2, 1), ('Z vs SMA20', 'z20', 2, 1), ('Boll %B', 'pctB', 0, 1), ('Trend R2', 'r2', 2, 1), ('Slope %/bar', 'slopePct', 3, 1),
+               ('Vol pctile', 'volPct', 0, 1), ('VaR95 %', 'var95', 2, 1), ('Max DD %', 'maxDD', 1, 1), ('1sd next bar', 'move1sd', 2, 1)]
+    qh = '%-14s' % 'Metric' + ''.join('%11s' % tf.upper() for tf in _DASH_ANALYSIS_TF)
+    qr = []
+    for lbl, key, d, mul in metrics:
+        qr.append('%-14s' % lbl + ''.join('%11s' % ('-' if not quant.get(tf) or quant[tf].get(key) is None else _pf(quant[tf][key] * mul, d)) for tf in _DASH_ANALYSIS_TF))
+    pdf.mono(qh, qr, 7)
+    pdf.bullets(qsum)
+    if qbias:
+        pdf.sub('Market bias (quant)')
+        pdf._need(16)
+        pdf._put(pdf.M, pdf.y, '%s  (conviction %d%%, score %+.2f)' % (qbias['bias'], qbias['conviction'], qbias['score']), 'F2', 10, colr(qbias['bias'])); pdf.y -= 14
+        for c in qbias['comments']:
+            pdf.para(c['text'], 8.6, label=c['title'])
+
+    # 4) predictive
+    pdf.heading('4. Predictive analysis (next-bar statistical model)')
+    for lbl, p in preds:
+        if not p:
+            pdf.para('not enough history', 8.8, label='Next ' + lbl); continue
+        pdf.para('%s | P(up) %.1f%% | now %s -> expected %s (%+.3f%%) | 1-sigma range %s - %s | model hit-rate %s%% over %d calls vs always-majority %s%% | reliability %s%s' % (
+            p['direction'], p['probUp'], _pf(p['last']), _pf(p['expectedPrice']), p['expectedMovePct'], _pf(p['rangeLow']), _pf(p['rangeHigh']),
+            _pf(p['backtestAcc'], 1), p['backtestCalls'], _pf(p['naiveAcc'], 1), p['reliability'], ' (no proven edge)' if p['reliability'] == 'LOW' else ''), 8.6, label='Next ' + lbl)
+    pdf.para('Statistical next-bar model, walk-forward tested on this symbol\'s own recent candles. Treat the probabilities and hit-rates, not the headline direction, as the signal.', 8, GREY)
+
+    # 5) overall
+    if ov:
+        pdf.heading('5. Overall analysis')
+        pdf._need(18)
+        pdf._put(pdf.M, pdf.y, '%s  (conviction %d%%, score %+.2f)' % (ov['bias'], ov['conviction'], ov['score']), 'F2', 11, colr(ov['bias'])); pdf.y -= 15
+        if ov.get('plan'):
+            p = ov['plan']
+            pdf.kv([('Action', p['action']), ('Order type', p['entryType']), ('Entry', _pf(p['entry'])), ('SL', _pf(p['sl'])), ('TP1', _pf(p['tp1'])), ('TP2', _pf(p['tp2']))], 9)
+        for c in ov['comments']:
+            pdf.para(c['text'], 8.6, label=c['title'])
+
+    # 6) algorithm
+    if al:
+        pdf.heading('6. Identified algorithm')
+        pdf.para('%s - match score %d%% | runner-up: %s | market bias %s' % (al['name'], al['confidence'], al['runnerUp']['name'], al['bias']), 9.5, bold=True)
+        pdf.mono('%-52s %6s' % ('Behaviour', 'Score'), ['%-52s %6.0f' % (s_['name'][:52], s_['score']) for s_ in al['scores']], 7)
+        for k, lbl in (('what', 'What is executing'), ('expect', 'What to expect'), ('playbook', 'Playbook'), ('risk', 'Risk / when it ends')):
+            pdf.para(al[k], 8.6, label=lbl)
+        pdf.sub('Evidence'); pdf.bullets(al['evidence'], 8)
+        pdf.para(al['note'], 7.8, GREY)
+
+    # 7) sentiment
+    if se:
+        pdf.heading('7. Sentiment analysis')
+        pdf._need(18)
+        pdf._put(pdf.M, pdf.y, '%s  (score %+.2f)' % (se['label'], se['score']), 'F2', 11, colr(se['label'])); pdf.y -= 15
+        for c in se['comments']:
+            pdf.para(c['text'], 8.6, label=c['title'])
+        if se.get('headlines'):
+            pdf.sub('Recent headlines (%s)' % se['query'])
+            pdf.bullets(['[%s] %s - %s' % ('+' if x['score'] > 0.1 else ('-' if x['score'] < -0.1 else '.'), x['title'], x.get('source') or '') for x in se['headlines']], 8)
+
+    # 8) order flow
+    if fl and not fl.get('noVolume'):
+        pdf.heading('8. Order flow analysis')
+        pdf._need(18)
+        pdf._put(pdf.M, pdf.y, '%s  (score %+.2f)' % (fl['control'], fl['score']), 'F2', 11, colr(fl['control'])); pdf.y -= 15
+        fh = '%-3s %7s %-8s %6s %7s %-8s %5s %7s %7s %9s %-17s %9s' % ('TF', 'Delta%', 'Control', 'LastD%', 'CVD20', 'Diverg', 'Vol x', 'Abs+/-', 'Imb B/S', 'POC', 'VAL-VAH', 'VWAP')
+        fr = []
+        for r in fl['rows']:
+            if r.get('noVolume'):
+                fr.append('%-3s no volume data' % r['tf'].upper()); continue
+            fr.append('%-3s %+7.1f %-8s %+6.0f %+6.1f%% %-8s %5s %3d/%-3d %3d/%-3d %9s %-17s %9s' % (
+                r['tf'].upper(), r['deltaPct'], r['control'], r['lastDeltaPct'], r['cvdChgPct'], r['divergence'] or '-', _pf(r['vspike'], 1), r['absorbBull'], r['absorbBear'],
+                r['imbBuy'], r['imbSell'], _pf(r['poc']), '%s-%s' % (_pf(r['val']), _pf(r['vah'])), _pf(r['vwap'])))
+        pdf.mono(fh, fr, 6.2)
+        for c in fl['comments']:
+            pdf.para(c['text'], 8.6, label=c['title'])
+
+    pdf.space(8)
+    pdf.para('Disclaimer: this report is generated by deterministic rules and statistical models from TradingView market data (and Zerodha data where connected). It is for education and research only, is not financial advice, and cannot predict markets with certainty. Always verify levels on your own chart and manage risk.', 7.8, GREY)
+    return pdf.build()
+
+@app.route('/api/dashboard/report', methods=['GET'])
+@login_required
+def dashboard_report():
+    import re as _re
+    tv = (request.args.get('tv') or '').strip().upper()
+    if not _re.fullmatch(_DASH_TV_SYM_RE, tv):
+        return jsonify({'success': False, 'error': 'Run Analyse first'}), 400
+    try:
+        data = _dash_report_pdf(tv)
+    except Exception as e:
+        return jsonify({'success': False, 'error': 'Report failed: ' + str(e)[:200]}), 500
+    if not data:
+        return jsonify({'success': False, 'error': 'No data available for ' + tv}), 502
+    name = _re.sub(r'[^A-Z0-9]+', '_', tv).strip('_') + '_analysis_' + _tg_now_ist().strftime('%Y%m%d_%H%M') + '.pdf'
+    return Response(data, mimetype='application/pdf', headers={'Content-Disposition': 'attachment; filename="%s"' % name, 'Cache-Control': 'no-store'})
 
 # --- Stocks Investing tab: pick a category (Momentum / Positional F&O /
 # Intraday F&O), rank the universe with the existing _tg_scan logic (same
@@ -23882,6 +24385,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <button class="mv-analyse-btn" id="mvAlgoBtn" type="button">Identify algorithm</button>
             <button class="mv-analyse-btn" id="mvSentBtn" type="button">Sentiment analysis</button>
             <button class="mv-analyse-btn" id="mvFlowBtn" type="button">Order flow analysis</button>
+            <button class="mv-analyse-btn" id="mvPlanBtn" type="button">Trade plan</button>
+            <button class="mv-analyse-btn" id="mvPdfBtn" type="button" style="background:#1d1b16;color:#fff">Download PDF</button>
           </div>
           <div id="mvQuantOut" style="margin-top:12px"></div>
           <div id="mvPredOut" style="margin-top:12px"></div>
@@ -23889,6 +24394,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <div id="mvAlgoOut" style="margin-top:12px"></div>
           <div id="mvSentOut" style="margin-top:12px"></div>
           <div id="mvFlowOut" style="margin-top:12px"></div>
+          <div id="mvPlanOut" style="margin-top:12px"></div>
+          <div id="mvPdfMsg" style="margin-top:8px;font-size:12px;color:#8a8474"></div>
         </div>
       </div>
     </div>
@@ -24132,7 +24639,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       body.innerHTML = '<div class="mv-unavail">Analysing…</div>';
       if (free) {
         curTv = null;
-        ['mvSymbolActions', 'mvQuantOut', 'mvPredOut', 'mvOverallOut', 'mvAlgoOut', 'mvSentOut', 'mvFlowOut'].forEach(function(id) { var e = document.getElementById(id); if (e) { e.style.display = id === 'mvSymbolActions' ? 'none' : ''; if (id !== 'mvSymbolActions') e.innerHTML = ''; } });
+        ['mvSymbolActions', 'mvQuantOut', 'mvPredOut', 'mvOverallOut', 'mvAlgoOut', 'mvSentOut', 'mvFlowOut', 'mvPlanOut', 'mvPdfMsg'].forEach(function(id) { var e = document.getElementById(id); if (e) { e.style.display = id === 'mvSymbolActions' ? 'none' : ''; if (id !== 'mvSymbolActions') e.innerHTML = ''; } });
       }
       resultCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       if (btn) btn.disabled = true;
@@ -24333,16 +24840,41 @@ HTML_PAGE = r"""<!DOCTYPE html>
       h += '</tbody></table></div><div style="margin-top:10px">' + commentsHtml(d.comments) + '</div>';
       return h;
     }
+    function renderPlan(d) {
+      var bull = d.direction === 'LONG', bear = d.direction === 'SHORT';
+      var col = bull ? '#1a7f4b' : (bear ? '#c0392b' : '#8a8474');
+      var h = '<div class="mv-lbl" style="margin-bottom:6px">TRADE PLAN — ' + esc(d.tvSymbol) + '</div>' +
+        '<div style="font-size:22px;font-weight:700;color:' + col + '">' + esc(d.direction) + ' <span style="font-size:12px;font-weight:400;color:#5b5648">· conviction ' + d.conviction + '% · score ' + (d.score >= 0 ? '+' : '') + n2(d.score, 2) + ' · ' + d.agree + ' of ' + d.models + ' models agree</span></div>';
+      if (d.plan) {
+        var p = d.plan;
+        h += '<div style="font-size:13px;margin:6px 0 4px"><b>' + esc(p.action) + '</b> — ' + esc(p.entryType) + ' · zone ' + n2(p.zone[0]) + ' – ' + n2(p.zone[1]) + '</div>' +
+          '<div class="mv-sum-row" style="margin:6px 0 10px;grid-template-columns:repeat(auto-fit,minmax(105px,1fr))">' +
+          '<div class="mv-sum-box"><div class="mv-lbl">ENTRY</div><b>' + n2(p.entry) + '</b></div>' +
+          '<div class="mv-sum-box short"><div class="mv-lbl">STOP LOSS</div><b>' + n2(p.sl) + '</b></div>' +
+          '<div class="mv-sum-box buy"><div class="mv-lbl">TP1 (1.5R)</div><b>' + n2(p.tp1) + '</b></div>' +
+          '<div class="mv-sum-box buy"><div class="mv-lbl">TP2 (3R)</div><b>' + n2(p.tp2) + '</b></div>' +
+          '<div class="mv-sum-box"><div class="mv-lbl">RISK / UNIT</div><b>' + n2(p.risk) + '</b></div></div>';
+      }
+      h += '<div class="mv-lbl" style="margin:6px 0 4px">CONFLUENCE CHECKLIST</div>';
+      (d.checklist || []).forEach(function(c) {
+        var vc = c.verdict === 'supports' || c.verdict === 'bullish' ? '#1a7f4b' : (c.verdict === 'against' || c.verdict === 'bearish' ? '#c0392b' : '#8a8474');
+        var icon = c.verdict === 'supports' ? '✔' : (c.verdict === 'against' ? '✘' : '•');
+        h += '<div style="display:flex;gap:8px;font-size:12px;margin-bottom:3px"><span style="color:' + vc + ';width:14px">' + icon + '</span><span style="flex:1">' + esc(c.name) + '</span>' +
+             '<span style="color:' + vc + '">' + (c.score >= 0 ? '+' : '') + n2(c.score, 2) + ' ' + esc(c.verdict) + '</span></div>';
+      });
+      h += '<div style="margin-top:10px">' + commentsHtml(d.comments) + '</div>';
+      return h;
+    }
     function runExtra(kind, btn) {
-      var out = document.getElementById({ quant: 'mvQuantOut', pred: 'mvPredOut', overall: 'mvOverallOut', algo: 'mvAlgoOut', sent: 'mvSentOut', flow: 'mvFlowOut' }[kind]);
+      var out = document.getElementById({ quant: 'mvQuantOut', pred: 'mvPredOut', overall: 'mvOverallOut', algo: 'mvAlgoOut', sent: 'mvSentOut', flow: 'mvFlowOut', plan: 'mvPlanOut' }[kind]);
       if (!curTv) { out.innerHTML = '<div class="mv-unavail">Run Analyse first.</div>'; return; }
-      out.innerHTML = '<div class="mv-unavail">' + ({ quant: 'Running quant analysis…', pred: 'Building predictions…', overall: 'Combining all analyses…', algo: 'Identifying the active algorithm…', sent: 'Reading sentiment (ratings, news, volatility)…', flow: 'Analysing order flow…' }[kind]) + ' (fetches 5 timeframes, can take ~20s)</div>';
+      out.innerHTML = '<div class="mv-unavail">' + ({ quant: 'Running quant analysis…', pred: 'Building predictions…', overall: 'Combining all analyses…', algo: 'Identifying the active algorithm…', sent: 'Reading sentiment (ratings, news, volatility)…', flow: 'Analysing order flow…', plan: 'Building the trade plan from every analysis…' }[kind]) + ' (fetches 5 timeframes, can take ~20s)</div>';
       btn.disabled = true;
-      fetch('/api/dashboard/' + ({ quant: 'quant', pred: 'predict', overall: 'overall', algo: 'algo', sent: 'sentiment', flow: 'orderflow' }[kind]) + '?tv=' + encodeURIComponent(curTv))
+      fetch('/api/dashboard/' + ({ quant: 'quant', pred: 'predict', overall: 'overall', algo: 'algo', sent: 'sentiment', flow: 'orderflow', plan: 'tradeplan' }[kind]) + '?tv=' + encodeURIComponent(curTv))
         .then(function(r) { return r.json(); }).then(function(d) {
           btn.disabled = false;
           if (!d || !d.success) { out.innerHTML = '<div class="mv-unavail">' + esc((d && d.error) || 'Failed') + '</div>'; return; }
-          out.innerHTML = kind === 'quant' ? renderQuant(d) : (kind === 'pred' ? renderPred(d) : (kind === 'algo' ? renderAlgo(d) : (kind === 'sent' ? renderSent(d) : (kind === 'flow' ? renderFlow(d) : renderOverall(d)))));
+          out.innerHTML = kind === 'quant' ? renderQuant(d) : (kind === 'pred' ? renderPred(d) : (kind === 'algo' ? renderAlgo(d) : (kind === 'sent' ? renderSent(d) : (kind === 'flow' ? renderFlow(d) : (kind === 'plan' ? renderPlan(d) : renderOverall(d))))));
         }).catch(function() { btn.disabled = false; out.innerHTML = '<div class="mv-unavail">Network error.</div>'; });
     }
     var qBtn = document.getElementById('mvQuantBtn'), pBtn = document.getElementById('mvPredBtn');
@@ -24355,6 +24887,30 @@ HTML_PAGE = r"""<!DOCTYPE html>
     var sBtn = document.getElementById('mvSentBtn'), fBtn = document.getElementById('mvFlowBtn');
     if (sBtn) sBtn.addEventListener('click', function() { runExtra('sent', sBtn); });
     if (fBtn) fBtn.addEventListener('click', function() { runExtra('flow', fBtn); });
+    var plBtn = document.getElementById('mvPlanBtn'), pdfBtn = document.getElementById('mvPdfBtn');
+    if (plBtn) plBtn.addEventListener('click', function() { runExtra('plan', plBtn); });
+    if (pdfBtn) pdfBtn.addEventListener('click', function() {
+      var msg = document.getElementById('mvPdfMsg');
+      if (!curTv) { msg.textContent = 'Run Analyse first.'; return; }
+      var label = pdfBtn.textContent;
+      pdfBtn.disabled = true; pdfBtn.textContent = 'Preparing PDF…';
+      msg.textContent = 'Running every analysis and building the PDF — this can take up to ~30s.';
+      fetch('/api/dashboard/report?tv=' + encodeURIComponent(curTv)).then(function(r) {
+        var ct = r.headers.get('content-type') || '';
+        if (ct.indexOf('application/pdf') === -1) return r.json().then(function(d) { throw new Error((d && d.error) || 'Report failed'); });
+        var cd = r.headers.get('content-disposition') || '';
+        var m = /filename="?([^";]+)"?/.exec(cd);
+        var name = m ? m[1] : (curTv.replace(/[^A-Z0-9]+/g, '_') + '_analysis.pdf');
+        return r.blob().then(function(b) { return { blob: b, name: name }; });
+      }).then(function(res) {
+        var url = URL.createObjectURL(res.blob);
+        var a = document.createElement('a'); a.href = url; a.download = res.name;
+        document.body.appendChild(a); a.click(); document.body.removeChild(a);
+        setTimeout(function() { URL.revokeObjectURL(url); }, 4000);
+        msg.textContent = 'Downloaded ' + res.name;
+      }).catch(function(e) { msg.textContent = 'PDF failed: ' + e.message; })
+        .then(function() { pdfBtn.disabled = false; pdfBtn.textContent = label; });
+    });
 
     // ---- Symbol tab: free-text ticker -> same multi-timeframe read ----
     var symInput = document.getElementById('mvSymbolInput'), symGo = document.getElementById('mvSymbolGo');
