@@ -5755,6 +5755,406 @@ def dashboard_algo():
     r.update({'success': True, 'tvSymbol': tv})
     return jsonify(r)
 
+# --- Symbol tab: Sentiment analysis + Order-flow analysis (deterministic, no Claude call). ---
+_SENT_POS = ('surge','surges','jump','jumps','gain','gains','rally','rallies','rise','rises','rose','beat','beats','record','upgrade','upgrades',
+             'buy','bullish','strong','strength','growth','profit','profits','high','highs','soar','soars','outperform','boost','boosts','rebound',
+             'rebounds','climb','climbs','optimism','optimistic','approve','approves','expansion','win','wins','breakout','recover','recovery',
+             'upbeat','accumulate','overweight','tops','hike','demand','inflows','positive','robust','supports','upside')
+_SENT_NEG = ('fall','falls','fell','drop','drops','slump','slumps','plunge','plunges','loss','losses','cut','cuts','downgrade','downgrades','sell',
+             'bearish','weak','weakness','decline','declines','miss','misses','crash','concern','concerns','fear','fears','slide','slides','lower',
+             'probe','fraud','tariff','tariffs','war','recession','selloff','sell-off','tumble','tumbles','slip','slips','risk','risks','warning',
+             'warns','default','ban','lawsuit','outflows','negative','downside','underweight','correction','pressure','crisis','shutdown','sanction','sanctions')
+_SENT_QUERY = {'XAUUSD': 'gold price', 'GOLD': 'gold price', 'XAGUSD': 'silver price', 'SILVER': 'silver price', 'USOIL': 'WTI crude oil price',
+               'UKOIL': 'Brent crude oil price', 'CL': 'WTI crude oil price', 'BRN': 'Brent crude oil price', 'NIFTY': 'Nifty 50',
+               'BANKNIFTY': 'Bank Nifty', 'SENSEX': 'Sensex', 'CNXFINANCE': 'Fin Nifty', 'GOLDTEN': 'gold price MCX', 'GOLDM': 'gold price MCX',
+               'CRUDEOIL': 'crude oil price MCX', 'NATURALGAS': 'natural gas price', 'BTCUSDT': 'Bitcoin price', 'BTCUSD': 'Bitcoin price',
+               'ETHUSDT': 'Ethereum price', 'ETHUSD': 'Ethereum price', 'DXY': 'US dollar index', 'SPX': 'S&P 500', 'IXIC': 'Nasdaq'}
+_DASH_NEWS_CACHE = {}   # {query: (ts, items)}
+
+def _dash_news_query(tv):
+    ex, _, sym = tv.partition(':')
+    sym = sym or ex
+    base = re.sub(r'\d+!$', '', sym)
+    if base in _SENT_QUERY:
+        return _SENT_QUERY[base]
+    if ex in ('NSE', 'BSE'):
+        return base + ' share price'
+    return base
+
+def _dash_headlines(tv, limit=15):
+    """Recent Google News RSS headlines for the symbol, each scored with a small
+    positive/negative word lexicon. Only the search words are sent out."""
+    import urllib.request as _ur, urllib.parse as _up
+    import xml.etree.ElementTree as _ET
+    from email.utils import parsedate_to_datetime as _pd
+    q = _dash_news_query(tv)
+    now = _zd_time.time()
+    ent = _DASH_NEWS_CACHE.get(q)
+    if ent and now - ent[0] < 600:
+        return q, ent[1]
+    items = []
+    try:
+        url = 'https://news.google.com/rss/search?q=' + _up.quote(q + ' when:7d', safe=':') + '&hl=en-IN&gl=IN&ceid=IN:en'
+        req = _ur.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+        with _ur.urlopen(req, timeout=10) as resp:
+            root = _ET.fromstring(resp.read())
+        for it in root.iter('item'):
+            title = (it.findtext('title') or '').strip()
+            if not title:
+                continue
+            src = ''
+            if ' - ' in title:
+                title, src = title.rsplit(' - ', 1)
+            low = ' ' + re.sub(r'[^a-z0-9\- ]', ' ', title.lower()) + ' '
+            pos = sum(1 for w in _SENT_POS if (' ' + w + ' ') in low)
+            neg = sum(1 for w in _SENT_NEG if (' ' + w + ' ') in low)
+            sc = (pos - neg) / max(1, pos + neg) if (pos or neg) else 0.0
+            age_h = None
+            try:
+                age_h = max(0.0, (now - _pd(it.findtext('pubDate')).timestamp()) / 3600.0)
+            except Exception:
+                pass
+            link = it.findtext('link') or ''
+            items.append({'title': title, 'source': src, 'score': round(sc, 2), 'ageH': round(age_h, 1) if age_h is not None else None,
+                          'link': link if link.startswith('https://') else ''})
+            if len(items) >= limit:
+                break
+    except Exception:
+        items = []
+    if items:
+        _DASH_NEWS_CACHE[q] = (now, items)
+    return q, items
+
+_SENT_INDEX_BASE = {'NSE:NIFTY': 'NIFTY', 'NSE:BANKNIFTY': 'BANKNIFTY', 'BSE:SENSEX': 'SENSEX', 'NSE:CNXFINANCE': 'FINNIFTY'}
+
+def _dash_sentiment(tv):
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+    TFS = {'1d': ('1D', 0.30), '1h': ('60', 0.25), '30m': ('30', 0.15), '15m': ('15', 0.15), '5m': ('5', 0.15)}
+    indian = tv.startswith(('NSE:', 'BSE:', 'MCX:'))
+    with _TPE(max_workers=8) as ex:
+        f_an = {tf: ex.submit(_dash_tf_analysis, tv, tf) for tf in TFS}
+        f_ta = {tf: ex.submit(_tv_fetch_ta, tv, TFS[tf][0]) for tf in TFS}
+        f_news = ex.submit(_dash_headlines, tv)
+        f_vix = ex.submit(_dash_tv_quote, 'NSE:INDIAVIX' if indian else 'CBOE:VIX')
+        out = {tf: f.result() for tf, f in f_an.items()}
+        ta = {tf: f.result() for tf, f in f_ta.items()}
+        query, news = f_news.result()
+        vix = f_vix.result()
+    if not any(out.values()):
+        return None
+    comp, wts = {}, {'tech': 0.30, 'breadth': 0.30, 'news': 0.20, 'options': 0.20}
+    # 1) TradingView technical-rating gauge
+    tw = ts = 0.0
+    ratings = []
+    for tf, (_, w) in TFS.items():
+        t = ta.get(tf)
+        if t and t.get('ratingScore') is not None:
+            ts += w * t['ratingScore']; tw += w
+            ratings.append({'tf': tf, 'label': t.get('rating'), 'score': round(t['ratingScore'], 2)})
+    if tw:
+        comp['tech'] = max(-1.0, min(1.0, ts / tw * 1.6))
+    # 2) trend breadth (SuperTrend / EMA / RSI / long-term MAs) across timeframes
+    bs = bn = 0.0
+    br = {'st': [0, 0], 'ema': [0, 0]}
+    for tf, (_, w) in TFS.items():
+        r = out.get(tf)
+        if not r:
+            continue
+        v = n = 0
+        if r.get('superTrend'):
+            up = r['superTrend']['direction'] == 'bullish'; v += 1 if up else -1; n += 1; br['st'][0 if up else 1] += 1
+        if r.get('emaCross'):
+            up = r['emaCross']['state'] == 'bullish'; v += 1 if up else -1; n += 1; br['ema'][0 if up else 1] += 1
+        if r.get('rsi') is not None:
+            v += max(-1.0, min(1.0, (r['rsi'] - 50) / 20.0)); n += 1
+        if tf == '1d':
+            for k in ('sma50', 'sma200'):
+                if r.get(k) is not None:
+                    v += 1 if r['lastPrice'] > r[k] else -1; n += 1
+        if n:
+            bs += w * v / n; bn += w
+    if bn:
+        comp['breadth'] = max(-1.0, min(1.0, bs / bn))
+    # 3) headline sentiment (recency-weighted)
+    if len(news) >= 3:
+        num = den = 0.0
+        for x in news:
+            wgt = 1.0 / (1.0 + (x['ageH'] if x['ageH'] is not None else 24.0) / 48.0)
+            num += wgt * x['score']; den += wgt
+        comp['news'] = max(-1.0, min(1.0, (num / den) * 1.5)) if den else 0.0
+    # 4) option positioning for indices when Zerodha is connected
+    opt = None
+    base = _SENT_INDEX_BASE.get(tv)
+    key = _dash_active_kite_session() if base else None
+    if base and key:
+        try:
+            opt = _dash_kite_oi(base, key)
+        except Exception:
+            opt = None
+    if opt and opt.get('pcr') is not None:
+        comp['options'] = max(-1.0, min(1.0, (opt['pcr'] - 1.0) * 2.5))   # PCR 1.2 ~ +0.5, 0.8 ~ -0.5
+    wsum = sum(wts[k] for k in comp)
+    score = sum(wts[k] * comp[k] for k in comp) / wsum if wsum else 0.0
+    label = ('VERY BULLISH' if score >= 0.5 else 'BULLISH' if score >= 0.2 else 'VERY BEARISH' if score <= -0.5 else 'BEARISH' if score <= -0.2 else 'NEUTRAL')
+    d1 = out.get('1d') or out.get('1h') or {}
+    names = {'tech': 'technical ratings', 'breadth': 'trend breadth', 'news': 'headlines', 'options': 'option positioning'}
+    C = []
+    C.append({'title': 'Verdict', 'text': '%s sentiment (blended score %+.2f from: %s).%s' % (
+        label, score, ', '.join('%s %+.2f' % (names[k], v) for k, v in comp.items()),
+        '' if len(comp) >= 3 else ' Fewer sources were available for this symbol, so treat it as lower-confidence.')})
+    if ratings:
+        C.append({'title': 'Technical ratings', 'text': "TradingView's aggregate of moving-average and oscillator indicators reads: " +
+                  '; '.join('%s %s (%+.2f)' % (r['tf'].upper(), r['label'], r['score']) for r in ratings) +
+                  '. When all timeframes lean the same way the crowd is aligned; mixed ratings mean indecision.'})
+    if 'breadth' in comp:
+        extra = ''
+        if d1.get('rsi') is not None and d1.get('sma50') and d1.get('sma200'):
+            extra = '1D RSI %.0f, price %s SMA50 and %s SMA200.' % (d1['rsi'], 'above' if d1['lastPrice'] > d1['sma50'] else 'below', 'above' if d1['lastPrice'] > d1['sma200'] else 'below')
+        C.append({'title': 'Trend breadth', 'text': 'SuperTrend is bullish on %d / bearish on %d timeframes; EMA 5/13 is bullish on %d / bearish on %d. %s' % (
+            br['st'][0], br['st'][1], br['ema'][0], br['ema'][1], extra)})
+    if 'news' in comp:
+        pos = sum(1 for x in news if x['score'] > 0.1); neg = sum(1 for x in news if x['score'] < -0.1)
+        C.append({'title': 'News flow', 'text': 'Of %d recent headlines for "%s", %d read positive, %d negative and %d neutral (keyword scoring - a rough gauge of tone, not a reading of the stories).' % (
+            len(news), query, pos, neg, len(news) - pos - neg)})
+    else:
+        C.append({'title': 'News flow', 'text': 'Too few recent headlines found for "%s" to score.' % query})
+    if vix and vix.get('price') is not None:
+        v = vix['price']
+        if indian:
+            reg = 'complacent / low fear' if v < 13 else ('normal' if v < 18 else ('elevated fear' if v < 24 else 'high fear'))
+            tip = ('Very low VIX means complacency: moves can accelerate sharply when volatility wakes up.' if v < 13 else
+                   ('High VIX favours smaller size and wider stops; extreme fear is often a contrarian buy zone.' if v >= 24 else 'No extreme in fear/greed from volatility.'))
+            C.append({'title': 'Fear gauge', 'text': 'India VIX %.2f (%+.1f%% today) - %s. %s' % (v, vix.get('changePct') or 0, reg, tip)})
+        else:
+            reg = 'complacent' if v < 15 else ('normal' if v < 20 else ('elevated fear' if v < 30 else 'panic'))
+            C.append({'title': 'Fear gauge', 'text': 'CBOE VIX %.2f (%+.1f%% today) - %s global risk appetite.' % (v, vix.get('changePct') or 0, reg)})
+    if opt and opt.get('pcr') is not None:
+        C.append({'title': 'Option positioning', 'text': 'Put/Call OI ratio %.2f (%s). OI support %s, OI resistance %s. High PCR (>1.2) means put writers are confident - bullish; low (<0.8) means call writers dominate - bearish.' % (
+            opt['pcr'], 'bullish' if opt['pcr'] > 1.2 else ('bearish' if opt['pcr'] < 0.8 else 'neutral'), opt.get('oiSupport_maxPutOI'), opt.get('oiResistance_maxCallOI'))})
+    elif base:
+        C.append({'title': 'Option positioning', 'text': 'Not shown - connect Zerodha (Automation menu) for live option-chain OI / PCR on this index.'})
+    crowd = []
+    if d1.get('rsi') is not None and d1['rsi'] >= 70 and score > 0.3:
+        crowd.append('1D RSI %.0f with a bullish crowd - positioning looks crowded long, so pullback risk is higher' % d1['rsi'])
+    if d1.get('rsi') is not None and d1['rsi'] <= 30 and score < -0.3:
+        crowd.append('1D RSI %.0f with a bearish crowd - capitulation-style readings often mark short-term lows' % d1['rsi'])
+    if crowd:
+        C.append({'title': 'Contrarian check', 'text': '; '.join(crowd) + '.'})
+    C.append({'title': 'Caveat', 'text': 'Sentiment here is derived from public data: TradingView indicator ratings, price-trend breadth, news-headline keywords, ' +
+              ('India VIX' if indian else 'CBOE VIX') + (' and option-chain OI' if opt else '') + '. It is not survey or social-media data. Not financial advice.'})
+    return {'label': label, 'score': round(score, 3), 'components': {k: round(v, 3) for k, v in comp.items()}, 'ratings': ratings,
+            'headlines': news[:8], 'vix': vix, 'query': query, 'comments': C}
+
+@app.route('/api/dashboard/sentiment', methods=['GET'])
+@login_required
+def dashboard_sentiment():
+    import re as _re
+    tv = (request.args.get('tv') or '').strip().upper()
+    if not _re.fullmatch(_DASH_TV_SYM_RE, tv):
+        return jsonify({'success': False, 'error': 'Run Analyse first'}), 400
+    try:
+        r = _dash_sentiment(tv)
+    except Exception as e:
+        return jsonify({'success': False, 'error': 'Sentiment analysis failed: ' + str(e)[:200]}), 500
+    if not r:
+        return jsonify({'success': False, 'error': 'No data available for ' + tv}), 502
+    r.update({'success': True, 'tvSymbol': tv})
+    return jsonify(r)
+
+# ---- Order flow: bar-level buy/sell delta (close-location method), CVD, divergence,
+# absorption, imbalance bars and a volume profile (POC / value area). Approximation:
+# there is no tick / bid-ask data on this feed. ----
+_OF_TF_W = {'1d': 0.15, '1h': 0.25, '30m': 0.15, '15m': 0.25, '5m': 0.20}
+
+def _dash_orderflow_tf(candles, tf):
+    n = len(candles) if candles else 0
+    if n < 40:
+        return None
+    vols = [c.get('volume', 0) or 0 for c in candles]
+    if sum(vols[-60:]) <= 0:
+        return {'noVolume': True, 'last': candles[-1]['close']}
+    closes = [c['close'] for c in candles]
+    delta = []
+    for c, v in zip(candles, vols):
+        rng = c['high'] - c['low']
+        delta.append(v * ((c['close'] - c['low']) - (c['high'] - c['close'])) / rng if rng > 0 else 0.0)
+    trs = [max(candles[i]['high'] - candles[i]['low'], abs(candles[i]['high'] - closes[i-1]), abs(candles[i]['low'] - closes[i-1])) for i in range(1, n)]
+    atr = sum(trs[:14]) / 14
+    for t in trs[14:]:
+        atr = (atr * 13 + t) / 14
+    W = 30
+    wv = sum(vols[-W:])
+    delta_pct = sum(delta[-W:]) / wv * 100 if wv else 0.0
+    last_delta_pct = delta[-1] / vols[-1] * 100 if vols[-1] else 0.0
+    cvd, run = [], 0.0
+    for d in delta:
+        run += d
+        cvd.append(run)
+    cvd_chg = cvd[-1] - cvd[-21]
+    price_chg = closes[-1] - closes[-21]
+    div = None
+    if atr > 0 and abs(price_chg) > 0.5 * atr:
+        if price_chg > 0 and cvd_chg < 0:
+            div = 'bearish'
+        elif price_chg < 0 and cvd_chg > 0:
+            div = 'bullish'
+    avg_v = sum(vols[-60:-3]) / 57 if n >= 63 else (sum(vols) / n)
+    vspike = (sum(vols[-3:]) / 3) / avg_v if avg_v else None
+    lo30, hi30 = min(c['low'] for c in candles[-30:]), max(c['high'] for c in candles[-30:])
+    absorb_b = absorb_s = imb_b = imb_s = 0
+    for i in range(n - 20, n):
+        c, v = candles[i], vols[i]
+        rng = c['high'] - c['low']
+        if avg_v and v > 1.5 * avg_v and rng < 0.7 * atr:
+            loc = (c['close'] - lo30) / (hi30 - lo30) if hi30 > lo30 else 0.5
+            if loc < 0.3:
+                absorb_b += 1
+            elif loc > 0.7:
+                absorb_s += 1
+    for i in range(n - 10, n):
+        v = vols[i]
+        if avg_v and v > 1.3 * avg_v and v > 0 and abs(delta[i]) / v > 0.7:
+            if delta[i] > 0:
+                imb_b += 1
+            else:
+                imb_s += 1
+    # volume profile over the last 100 bars
+    prof_c = candles[-100:]
+    lo, hi = min(c['low'] for c in prof_c), max(c['high'] for c in prof_c)
+    nb = 24
+    step = (hi - lo) / nb if hi > lo else 1.0
+    bins = [0.0] * nb
+    for c in prof_c:
+        v = c.get('volume', 0) or 0
+        if v <= 0:
+            continue
+        a = max(0, min(nb - 1, int((c['low'] - lo) / step)))
+        b = max(0, min(nb - 1, int((c['high'] - lo) / step)))
+        share = v / (b - a + 1)
+        for k in range(a, b + 1):
+            bins[k] += share
+    poc_i = max(range(nb), key=lambda k: bins[k])
+    tot = sum(bins)
+    va, l, r = bins[poc_i], poc_i, poc_i
+    while va < 0.7 * tot and (l > 0 or r < nb - 1):
+        up = bins[r + 1] if r < nb - 1 else -1
+        dn = bins[l - 1] if l > 0 else -1
+        if up >= dn:
+            r += 1; va += up
+        else:
+            l -= 1; va += dn
+    poc, vah, val = lo + (poc_i + 0.5) * step, lo + (r + 1) * step, lo + l * step
+    last = closes[-1]
+    if tf == '1d':
+        w = candles[-20:]
+        vv = sum(c.get('volume', 0) or 0 for c in w)
+        vwap = sum((c['high'] + c['low'] + c['close']) / 3 * (c.get('volume', 0) or 0) for c in w) / vv if vv else None
+    else:
+        try:
+            vwap = compute_vwap(candles)[-1]['value']
+        except Exception:
+            vwap = None
+    loc_txt = 'above value area' if last > vah else ('below value area' if last < val else 'inside value area')
+    return {'noVolume': False, 'last': last, 'deltaPct': delta_pct, 'lastDeltaPct': last_delta_pct,
+            'control': 'buyers' if delta_pct > 8 else ('sellers' if delta_pct < -8 else 'balanced'),
+            'cvdChgPct': (cvd_chg / sum(vols[-21:]) * 100) if sum(vols[-21:]) else 0.0, 'priceChg': price_chg,
+            'divergence': div, 'vspike': vspike, 'absorbBull': absorb_b, 'absorbBear': absorb_s, 'imbBuy': imb_b, 'imbSell': imb_s,
+            'poc': poc, 'vah': vah, 'val': val, 'vwap': vwap, 'location': loc_txt, 'atr': atr}
+
+def _dash_orderflow(tv):
+    # NSE index spot volume is a constituent sum; futures volume is the true traded flow
+    src = tv + '1!' if tv in ('NSE:NIFTY', 'NSE:BANKNIFTY') else tv
+    cdl = _dash_candles_all(src)
+    rows = {tf: _dash_orderflow_tf(cdl.get(tf), tf) for tf in _OF_TF_W}
+    ok = {tf: r for tf, r in rows.items() if r and not r.get('noVolume')}
+    if not any(rows.values()):
+        return None
+    if not ok:
+        return {'noVolume': True, 'source': src}
+    wsum = sum(_OF_TF_W[t] for t in ok)
+    sc = 0.0
+    for tf, r in ok.items():
+        s = max(-1.0, min(1.0, r['deltaPct'] / 25.0))
+        s += {'bullish': 0.3, 'bearish': -0.3}.get(r['divergence'], 0)
+        s += 0.1 * (r['absorbBull'] - r['absorbBear']) + 0.1 * (r['imbBuy'] - r['imbSell'])
+        sc += _OF_TF_W[tf] * max(-1.0, min(1.0, s))
+    score = sc / wsum
+    control = 'BUYERS IN CONTROL' if score >= 0.2 else ('SELLERS IN CONTROL' if score <= -0.2 else 'BALANCED / CONTESTED')
+    ref = ok.get('1h') or ok.get('15m') or next(iter(ok.values()))
+    C = []
+    C.append({'title': 'Verdict', 'text': '%s (order-flow score %+.2f). ' % (control, score) +
+              ' | '.join('%s %s (%+.1f%%)' % (t.upper(), ok[t]['control'], ok[t]['deltaPct']) for t in _OF_TF_W if t in ok) +
+              '. Delta % is net buy-minus-sell volume as a share of total volume over the last 30 bars.'})
+    cv = []
+    for t in ('15m', '1h', '1d'):
+        r = ok.get(t)
+        if r:
+            cv.append('%s CVD %s %.1f%% of volume over 20 bars while price %s %.2f' % (t.upper(), 'rose' if r['cvdChgPct'] > 0 else 'fell', abs(r['cvdChgPct']), 'rose' if r['priceChg'] > 0 else 'fell', abs(r['priceChg'])))
+    C.append({'title': 'Cumulative delta (CVD)', 'text': '; '.join(cv) + '. Price and CVD moving together confirms the move; a split between them is a warning.'})
+    divs = [(t, r['divergence']) for t, r in ok.items() if r['divergence']]
+    if divs:
+        dtxt = '; '.join('%s %s divergence - price %s but net aggressive %s' % (t.upper(), d, 'is rising' if d == 'bearish' else 'is falling', 'selling' if d == 'bearish' else 'buying') for t, d in divs) + \
+               '. Bearish divergence = rally lacks buyers; bullish = selloff lacks sellers.'
+    else:
+        dtxt = 'None - price and delta agree on every timeframe.'
+    C.append({'title': 'Divergence', 'text': dtxt})
+    ab, ib = [], []
+    for t, r in ok.items():
+        if r['absorbBull'] or r['absorbBear']:
+            ab.append('%s: %d bullish (heavy volume absorbed near lows) / %d bearish (absorbed near highs)' % (t.upper(), r['absorbBull'], r['absorbBear']))
+        if r['imbBuy'] or r['imbSell']:
+            ib.append('%s: %d buy-imbalance / %d sell-imbalance bars' % (t.upper(), r['imbBuy'], r['imbSell']))
+    C.append({'title': 'Absorption & imbalances', 'text': ('Absorption (high volume, small range): ' + '; '.join(ab) + '. ' if ab else 'No clear absorption bars. ') +
+              ('Imbalance bars (one-sided aggressive flow, last 10 bars): ' + '; '.join(ib) + '.' if ib else 'No one-sided imbalance bars in the last 10 bars.')})
+    pr = []
+    for t in ('1h', '15m', '1d'):
+        r = ok.get(t)
+        if r:
+            pr.append('%s: POC %.2f, value area %.2f-%.2f, price %s%s' % (t.upper(), r['poc'], r['val'], r['vah'], r['location'], (', VWAP %.2f' % r['vwap']) if r['vwap'] else ''))
+    C.append({'title': 'Volume profile', 'text': '; '.join(pr) + '. The POC (point of control) is where most volume traded - price is magnetised to it; acceptance above/below the value area signals a new range.'})
+    sp = [t for t, r in ok.items() if r['vspike'] and r['vspike'] >= 1.5]
+    C.append({'title': 'Participation', 'text': ('Volume is running %.1fx normal on %s - real participation behind the current move.' % (max(ok[t]['vspike'] for t in sp), '/'.join(x.upper() for x in sp))) if sp else 'Volume is at normal levels - no unusual participation.'})
+    if score >= 0.2:
+        imp = 'Buyers are the aggressors. Dips toward the POC (%.2f) / value-area low (%.2f) that hold on rising buy-delta are the higher-probability long entries; below %.2f the buy-side case weakens.' % (ref['poc'], ref['val'], ref['val'])
+    elif score <= -0.2:
+        imp = 'Sellers are the aggressors. Rallies toward the POC (%.2f) / value-area high (%.2f) that fail on sell-delta are the higher-probability short entries; above %.2f the sell-side case weakens.' % (ref['poc'], ref['vah'], ref['vah'])
+    else:
+        imp = 'Neither side is in control - expect rotation around the POC (%.2f) inside the value area %.2f-%.2f. Wait for delta to expand with a break of the area before taking direction.' % (ref['poc'], ref['val'], ref['vah'])
+    C.append({'title': 'Trade implication', 'text': imp})
+    if src != tv:
+        extra = 'Index volume shown is from the front-month futures (%s).' % src
+    elif tv.startswith(('OANDA:', 'TVC:', 'FX:', 'FX_IDC:')):
+        extra = 'Volume on spot FX/commodity feeds is tick volume, not exchange volume.'
+    else:
+        extra = ''
+    C.append({'title': 'Caveat', 'text': "Delta is estimated from each candle's close location within its range x volume (no tick or bid/ask data is available), so treat it as an approximation of aggressive buying/selling. " + extra})
+    out_rows = []
+    for t in ('1d', '1h', '30m', '15m', '5m'):
+        r = rows.get(t)
+        if not r or r.get('noVolume'):
+            out_rows.append({'tf': t, 'noVolume': True})
+        else:
+            out_rows.append(dict({'tf': t}, **{k: (round(v, 4) if isinstance(v, float) else v) for k, v in r.items()}))
+    return {'noVolume': False, 'control': control, 'score': round(score, 3), 'source': src, 'rows': out_rows, 'comments': C}
+
+@app.route('/api/dashboard/orderflow', methods=['GET'])
+@login_required
+def dashboard_orderflow():
+    import re as _re
+    tv = (request.args.get('tv') or '').strip().upper()
+    if not _re.fullmatch(_DASH_TV_SYM_RE, tv):
+        return jsonify({'success': False, 'error': 'Run Analyse first'}), 400
+    try:
+        r = _dash_orderflow(tv)
+    except Exception as e:
+        return jsonify({'success': False, 'error': 'Order-flow analysis failed: ' + str(e)[:200]}), 500
+    if not r:
+        return jsonify({'success': False, 'error': 'No candle data for ' + tv}), 502
+    if r.get('noVolume'):
+        return jsonify({'success': False, 'error': 'This feed carries no volume for ' + tv + ', so order flow cannot be computed.'})
+    r.update({'success': True, 'tvSymbol': tv})
+    return jsonify(r)
+
 # --- Stocks Investing tab: pick a category (Momentum / Positional F&O /
 # Intraday F&O), rank the universe with the existing _tg_scan logic (same
 # ranking the Telegram alerts + Stocks Bot panel already use), and run the
@@ -23480,11 +23880,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <button class="mv-analyse-btn" id="mvPredBtn" type="button">Predictive analysis</button>
             <button class="mv-analyse-btn" id="mvOverallBtn" type="button">Overall analysis</button>
             <button class="mv-analyse-btn" id="mvAlgoBtn" type="button">Identify algorithm</button>
+            <button class="mv-analyse-btn" id="mvSentBtn" type="button">Sentiment analysis</button>
+            <button class="mv-analyse-btn" id="mvFlowBtn" type="button">Order flow analysis</button>
           </div>
           <div id="mvQuantOut" style="margin-top:12px"></div>
           <div id="mvPredOut" style="margin-top:12px"></div>
           <div id="mvOverallOut" style="margin-top:12px"></div>
           <div id="mvAlgoOut" style="margin-top:12px"></div>
+          <div id="mvSentOut" style="margin-top:12px"></div>
+          <div id="mvFlowOut" style="margin-top:12px"></div>
         </div>
       </div>
     </div>
@@ -23728,7 +24132,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       body.innerHTML = '<div class="mv-unavail">Analysing…</div>';
       if (free) {
         curTv = null;
-        ['mvSymbolActions', 'mvQuantOut', 'mvPredOut', 'mvOverallOut', 'mvAlgoOut'].forEach(function(id) { var e = document.getElementById(id); if (e) { e.style.display = id === 'mvSymbolActions' ? 'none' : ''; if (id !== 'mvSymbolActions') e.innerHTML = ''; } });
+        ['mvSymbolActions', 'mvQuantOut', 'mvPredOut', 'mvOverallOut', 'mvAlgoOut', 'mvSentOut', 'mvFlowOut'].forEach(function(id) { var e = document.getElementById(id); if (e) { e.style.display = id === 'mvSymbolActions' ? 'none' : ''; if (id !== 'mvSymbolActions') e.innerHTML = ''; } });
       }
       resultCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       if (btn) btn.disabled = true;
@@ -23877,16 +24281,68 @@ HTML_PAGE = r"""<!DOCTYPE html>
         '<div style="font-size:11px;color:#8a8474">' + esc(d.note) + '</div>';
       return h;
     }
+    function commentsHtml(list) {
+      return (list || []).map(function(x) {
+        return '<div style="font-size:12.5px;line-height:1.55;color:#3d3a31;margin-bottom:7px;white-space:normal"><b>' + esc(x.title) + ':</b> ' + esc(x.text) + '</div>';
+      }).join('');
+    }
+    function scoreChip(l, v) {
+      return '<span style="display:inline-block;margin:2px 6px 2px 0;padding:2px 8px;border-radius:10px;background:#f3f1ea;font-size:11px">' + l +
+        ' <b style="color:' + (v > 0.1 ? '#1a7f4b' : (v < -0.1 ? '#c0392b' : '#8a8474')) + '">' + (v >= 0 ? '+' : '') + n2(v, 2) + '</b></span>';
+    }
+    function renderSent(d) {
+      var bull = d.label.indexOf('BULL') >= 0, bear = d.label.indexOf('BEAR') >= 0;
+      var col = bull ? '#1a7f4b' : (bear ? '#c0392b' : '#8a8474');
+      var names = { tech: 'Tech ratings', breadth: 'Trend breadth', news: 'Headlines', options: 'Options PCR' };
+      var h = '<div class="mv-lbl" style="margin-bottom:6px">SENTIMENT ANALYSIS — ' + esc(d.tvSymbol) + '</div>' +
+        '<div style="font-size:20px;font-weight:700;color:' + col + '">' + esc(d.label) + ' <span style="font-size:12px;font-weight:400;color:#5b5648">· score ' + (d.score >= 0 ? '+' : '') + n2(d.score, 2) + '</span></div>' +
+        '<div style="margin:4px 0 8px">' + Object.keys(d.components).map(function(k) { return scoreChip(names[k] || k, d.components[k]); }).join('') +
+        (d.vix && d.vix.price != null ? '<span style="display:inline-block;margin:2px 6px 2px 0;padding:2px 8px;border-radius:10px;background:#f3f1ea;font-size:11px">VIX <b>' + n2(d.vix.price, 2) + '</b></span>' : '') + '</div>';
+      if (d.ratings && d.ratings.length) {
+        h += '<div style="margin-bottom:8px">' + d.ratings.map(function(r) { return scoreChip(r.tf.toUpperCase() + ' ' + esc(r.label), r.score); }).join('') + '</div>';
+      }
+      h += commentsHtml(d.comments);
+      if (d.headlines && d.headlines.length) {
+        h += '<div class="mv-lbl" style="margin:8px 0 4px">RECENT HEADLINES — "' + esc(d.query) + '"</div><ul style="margin:0 0 6px 18px;padding:0;font-size:12px;line-height:1.5;color:#5b5648">' +
+          d.headlines.map(function(x) {
+            var tag = x.score > 0.1 ? '<b style="color:#1a7f4b">+</b>' : (x.score < -0.1 ? '<b style="color:#c0392b">−</b>' : '<b style="color:#8a8474">·</b>');
+            var t = esc(x.title);
+            if (x.link) t = '<a href="' + esc(x.link) + '" target="_blank" rel="noopener noreferrer" style="color:inherit">' + t + '</a>';
+            return '<li>' + tag + ' ' + t + ' <span style="color:#8a8474">— ' + esc(x.source || '') + (x.ageH != null ? ', ' + (x.ageH < 48 ? Math.round(x.ageH) + 'h' : Math.round(x.ageH / 24) + 'd') + ' ago' : '') + '</span></li>';
+          }).join('') + '</ul>';
+      }
+      return h;
+    }
+    function renderFlow(d) {
+      var bull = d.control.indexOf('BUYERS') === 0, bear = d.control.indexOf('SELLERS') === 0;
+      var col = bull ? '#1a7f4b' : (bear ? '#c0392b' : '#8a8474');
+      var h = '<div class="mv-lbl" style="margin-bottom:6px">ORDER FLOW ANALYSIS — ' + esc(d.tvSymbol) + (d.source !== d.tvSymbol ? ' (volume from ' + esc(d.source) + ')' : '') + '</div>' +
+        '<div style="font-size:20px;font-weight:700;color:' + col + '">' + esc(d.control) + ' <span style="font-size:12px;font-weight:400;color:#5b5648">· score ' + (d.score >= 0 ? '+' : '') + n2(d.score, 2) + '</span></div>' +
+        '<div class="mv-tf-table-wrap" style="margin-top:8px"><table class="mv-tf-table"><thead><tr><th>TF</th><th>Delta %</th><th>Control</th><th>Last bar Δ%</th><th>CVD (20b)</th><th>Diverg.</th><th>Vol ×</th><th>Absorb ▲/▼</th><th>Imbal. B/S</th><th>POC</th><th>VAL–VAH</th><th>VWAP</th><th>Price</th></tr></thead><tbody>';
+      d.rows.forEach(function(r) {
+        var lab = TF_LABEL[r.tf];
+        if (r.noVolume) { h += '<tr><td><b>' + lab + '</b></td><td colspan="12" style="color:#8a8474">no volume data</td></tr>'; return; }
+        var cc = r.control === 'buyers' ? 'mv-bias-bull' : (r.control === 'sellers' ? 'mv-bias-bear' : 'mv-bias-flat');
+        h += '<tr><td><b>' + lab + '</b></td><td class="' + cc + '">' + (r.deltaPct >= 0 ? '+' : '') + n2(r.deltaPct, 1) + '</td><td class="' + cc + '">' + esc(r.control) + '</td>' +
+          '<td>' + (r.lastDeltaPct >= 0 ? '+' : '') + n2(r.lastDeltaPct, 0) + '</td>' +
+          '<td class="' + (r.cvdChgPct > 0 ? 'mv-bias-bull' : 'mv-bias-bear') + '">' + (r.cvdChgPct > 0 ? '↑' : '↓') + ' ' + n2(Math.abs(r.cvdChgPct), 1) + '%</td>' +
+          '<td class="' + (r.divergence === 'bullish' ? 'mv-bias-bull' : (r.divergence === 'bearish' ? 'mv-bias-bear' : '')) + '">' + (r.divergence || '—') + '</td>' +
+          '<td>' + (r.vspike != null ? n2(r.vspike, 1) + '×' : '—') + '</td><td>' + r.absorbBull + ' / ' + r.absorbBear + '</td><td>' + r.imbBuy + ' / ' + r.imbSell + '</td>' +
+          '<td>' + n2(r.poc) + '</td><td>' + n2(r.val) + '–' + n2(r.vah) + '</td><td>' + (r.vwap != null ? n2(r.vwap) : '—') + '</td><td>' + esc(r.location.replace(' value area', ' VA')) + '</td></tr>';
+      });
+      h += '</tbody></table></div><div style="margin-top:10px">' + commentsHtml(d.comments) + '</div>';
+      return h;
+    }
     function runExtra(kind, btn) {
-      var out = document.getElementById({ quant: 'mvQuantOut', pred: 'mvPredOut', overall: 'mvOverallOut', algo: 'mvAlgoOut' }[kind]);
+      var out = document.getElementById({ quant: 'mvQuantOut', pred: 'mvPredOut', overall: 'mvOverallOut', algo: 'mvAlgoOut', sent: 'mvSentOut', flow: 'mvFlowOut' }[kind]);
       if (!curTv) { out.innerHTML = '<div class="mv-unavail">Run Analyse first.</div>'; return; }
-      out.innerHTML = '<div class="mv-unavail">' + ({ quant: 'Running quant analysis…', pred: 'Building predictions…', overall: 'Combining all analyses…', algo: 'Identifying the active algorithm…' }[kind]) + ' (fetches 5 timeframes, can take ~20s)</div>';
+      out.innerHTML = '<div class="mv-unavail">' + ({ quant: 'Running quant analysis…', pred: 'Building predictions…', overall: 'Combining all analyses…', algo: 'Identifying the active algorithm…', sent: 'Reading sentiment (ratings, news, volatility)…', flow: 'Analysing order flow…' }[kind]) + ' (fetches 5 timeframes, can take ~20s)</div>';
       btn.disabled = true;
-      fetch('/api/dashboard/' + ({ quant: 'quant', pred: 'predict', overall: 'overall', algo: 'algo' }[kind]) + '?tv=' + encodeURIComponent(curTv))
+      fetch('/api/dashboard/' + ({ quant: 'quant', pred: 'predict', overall: 'overall', algo: 'algo', sent: 'sentiment', flow: 'orderflow' }[kind]) + '?tv=' + encodeURIComponent(curTv))
         .then(function(r) { return r.json(); }).then(function(d) {
           btn.disabled = false;
           if (!d || !d.success) { out.innerHTML = '<div class="mv-unavail">' + esc((d && d.error) || 'Failed') + '</div>'; return; }
-          out.innerHTML = kind === 'quant' ? renderQuant(d) : (kind === 'pred' ? renderPred(d) : (kind === 'algo' ? renderAlgo(d) : renderOverall(d)));
+          out.innerHTML = kind === 'quant' ? renderQuant(d) : (kind === 'pred' ? renderPred(d) : (kind === 'algo' ? renderAlgo(d) : (kind === 'sent' ? renderSent(d) : (kind === 'flow' ? renderFlow(d) : renderOverall(d)))));
         }).catch(function() { btn.disabled = false; out.innerHTML = '<div class="mv-unavail">Network error.</div>'; });
     }
     var qBtn = document.getElementById('mvQuantBtn'), pBtn = document.getElementById('mvPredBtn');
@@ -23896,6 +24352,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
     if (oBtn) oBtn.addEventListener('click', function() { runExtra('overall', oBtn); });
     var aBtn = document.getElementById('mvAlgoBtn');
     if (aBtn) aBtn.addEventListener('click', function() { runExtra('algo', aBtn); });
+    var sBtn = document.getElementById('mvSentBtn'), fBtn = document.getElementById('mvFlowBtn');
+    if (sBtn) sBtn.addEventListener('click', function() { runExtra('sent', sBtn); });
+    if (fBtn) fBtn.addEventListener('click', function() { runExtra('flow', fBtn); });
 
     // ---- Symbol tab: free-text ticker -> same multi-timeframe read ----
     var symInput = document.getElementById('mvSymbolInput'), symGo = document.getElementById('mvSymbolGo');
