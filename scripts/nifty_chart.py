@@ -6083,6 +6083,71 @@ def _dash_orderflow_tf(candles, tf):
             'divergence': div, 'vspike': vspike, 'absorbBull': absorb_b, 'absorbBear': absorb_s, 'imbBuy': imb_b, 'imbSell': imb_s,
             'poc': poc, 'vah': vah, 'val': val, 'vwap': vwap, 'location': loc_txt, 'atr': atr}
 
+def _dash_flow_setup(score, ref, atr, last):
+    """Entry / SL / TP from the order-flow read: levels come from the volume profile
+    (POC, value-area high/low) of the reference timeframe, risk sizing from ATR, and the
+    side from the delta/CVD score. Directional when one side controls, otherwise two
+    conditional range-fade plans at the value-area edges."""
+    poc, vah, val = ref['poc'], ref['vah'], ref['val']
+    lv = sorted([val, poc, vah])
+    r2 = lambda v: round(v, 2)
+    def build(sg, entry, etype, inv_level, trigger):
+        # stop beyond the structural level that must hold, clamped to 0.75-2.5 ATR
+        dist = abs(entry - inv_level) + 0.25 * atr if inv_level is not None else 1.5 * atr
+        dist = max(0.75 * atr, min(2.5 * atr, dist))
+        sl = entry - sg * dist
+        ahead = sorted([x for x in lv if (x - entry) * sg > 0.25 * atr], key=lambda x: abs(x - entry))
+        # TP1 = nearest profile level worth 1-3R, else 1.5R; TP2 = next level worth 2.5-6R, else 3R
+        t1 = next((x for x in ahead if dist <= abs(x - entry) <= 3.0 * dist), None)
+        tp1 = t1 if t1 is not None else entry + sg * 1.5 * dist
+        beyond = [x for x in ahead if 2.5 * dist <= abs(x - entry) <= 6.0 * dist and abs(x - entry) > abs(tp1 - entry) + 0.25 * atr]
+        tp2 = beyond[0] if beyond else entry + sg * max(3.0 * dist, abs(tp1 - entry) + dist)
+        return {'side': 'LONG' if sg > 0 else 'SHORT', 'entryType': etype, 'entry': r2(entry), 'sl': r2(sl), 'tp1': r2(tp1), 'tp2': r2(tp2),
+                'risk': r2(dist), 'rr1': round(abs(tp1 - entry) / dist, 2), 'rr2': round(abs(tp2 - entry) / dist, 2), 'trigger': trigger}
+    if score >= 0.2 or score <= -0.2:
+        sg = 1 if score > 0 else -1
+        above = (last - poc) * sg > 0            # price on the side of POC the trade wants
+        if sg > 0:
+            inside_or_above = last > poc
+            edge = vah if last > vah else poc
+        else:
+            inside_or_above = last < poc
+            edge = val if last < val else poc
+        gap = (last - edge) * sg
+        if inside_or_above and 0.3 * atr <= gap <= 1.5 * atr:
+            entry, etype = edge, 'LIMIT at %s %.2f (pullback to the level)' % ('value-area edge' if edge != poc else 'volume POC', edge)
+            below = [x for x in lv if (entry - x) * sg > 0.25 * atr]
+            inv = max(below) if sg > 0 and below else (min(below) if below else None)
+            if sg < 0:
+                above_l = [x for x in lv if (x - entry) > 0.25 * atr]
+                inv = min(above_l) if above_l else None
+            trig = 'Buy-delta must return on the 5m/15m (last-bar delta positive, CVD turning up) as price taps the level.' if sg > 0 else \
+                   'Sell-delta must return on the 5m/15m (last-bar delta negative, CVD turning down) as price taps the level.'
+        elif inside_or_above:
+            entry, etype = last, 'MARKET at current price (already away from the level - do not chase if the next bar is a large spike)'
+            inv = poc if (last - poc) * sg > 0.25 * atr else None
+            trig = 'Take it on a 5m close with delta in the trade direction; skip if delta flips against it.'
+        else:
+            entry = poc + sg * 0.1 * atr
+            etype = '%s STOP at %.2f (reclaim of the volume POC)' % ('BUY' if sg > 0 else 'SELL', entry)
+            inv = None
+            trig = 'Price is on the wrong side of the POC: only trade after a 15m close back %s it with delta confirming.' % ('above' if sg > 0 else 'below')
+        plan = build(sg, entry, etype, inv, trig)
+        plan['mode'] = 'directional'
+        return plan
+    # balanced: fade the value-area edges back to the POC (only valid while price rotates inside the area)
+    plans = []
+    if val < last < vah:
+        long_ = build(1, val, 'LIMIT at value-area low %.2f' % val, val - 0.75 * atr, 'Needs buy absorption / delta turning positive at the low; skip if price closes below it.')
+        short = build(-1, vah, 'LIMIT at value-area high %.2f' % vah, vah + 0.75 * atr, 'Needs sell absorption / delta turning negative at the high; skip if price closes above it.')
+        long_['tp1'], short['tp1'] = r2(poc), r2(poc)
+        long_['tp2'], short['tp2'] = r2(vah), r2(val)
+        for pl in (long_, short):
+            pl['rr1'] = round(abs(pl['tp1'] - pl['entry']) / pl['risk'], 2); pl['rr2'] = round(abs(pl['tp2'] - pl['entry']) / pl['risk'], 2)
+        plans = [long_, short]
+    return {'mode': 'range', 'plans': plans, 'note': 'Neither side controls: no directional trade. Range-fade levels apply only while price stays inside the value area %.2f-%.2f.' % (val, vah) if plans else
+            'Price is outside the value area with no side in control - wait for acceptance back inside or a clear delta signal.'}
+
 def _dash_orderflow(tv):
     # NSE index spot volume is a constituent sum; futures volume is the true traded flow
     src = tv + '1!' if tv in ('NSE:NIFTY', 'NSE:BANKNIFTY') else tv
@@ -6143,6 +6208,17 @@ def _dash_orderflow(tv):
     else:
         imp = 'Neither side is in control - expect rotation around the POC (%.2f) inside the value area %.2f-%.2f. Wait for delta to expand with a break of the area before taking direction.' % (ref['poc'], ref['val'], ref['vah'])
     C.append({'title': 'Trade implication', 'text': imp})
+    atr_ref = (ok.get('15m') or ref).get('atr') or ref.get('atr')
+    setup = _dash_flow_setup(score, ref, atr_ref, ref['last']) if atr_ref else None
+    if setup:
+        def _ptxt(pl):
+            return '%s - %s. Entry %.2f, SL %.2f, TP1 %.2f (%.1fR), TP2 %.2f (%.1fR). %s' % (pl['side'], pl['entryType'], pl['entry'], pl['sl'], pl['tp1'], pl['rr1'], pl['tp2'], pl['rr2'], pl['trigger'])
+        if setup['mode'] == 'directional':
+            C.append({'title': 'Entry / SL / TP', 'text': _ptxt(setup) + ' Levels come from the 1H volume profile (POC %.2f, value area %.2f-%.2f); stop sized from the 15m ATR.' % (ref['poc'], ref['val'], ref['vah'])})
+        elif setup['plans']:
+            C.append({'title': 'Entry / SL / TP', 'text': setup['note'] + ' ' + ' || '.join(_ptxt(pl) for pl in setup['plans'])})
+        else:
+            C.append({'title': 'Entry / SL / TP', 'text': setup['note']})
     if src != tv:
         extra = 'Index volume shown is from the front-month futures (%s).' % src
     elif tv.startswith(('OANDA:', 'TVC:', 'FX:', 'FX_IDC:')):
@@ -6157,7 +6233,7 @@ def _dash_orderflow(tv):
             out_rows.append({'tf': t, 'noVolume': True})
         else:
             out_rows.append(dict({'tf': t}, **{k: (round(v, 4) if isinstance(v, float) else v) for k, v in r.items()}))
-    return {'noVolume': False, 'control': control, 'score': round(score, 3), 'source': src, 'rows': out_rows, 'comments': C}
+    return {'noVolume': False, 'control': control, 'score': round(score, 3), 'source': src, 'rows': out_rows, 'comments': C, 'setup': setup}
 
 @app.route('/api/dashboard/orderflow', methods=['GET'])
 @login_required
@@ -24837,7 +24913,24 @@ HTML_PAGE = r"""<!DOCTYPE html>
           '<td>' + (r.vspike != null ? n2(r.vspike, 1) + '×' : '—') + '</td><td>' + r.absorbBull + ' / ' + r.absorbBear + '</td><td>' + r.imbBuy + ' / ' + r.imbSell + '</td>' +
           '<td>' + n2(r.poc) + '</td><td>' + n2(r.val) + '–' + n2(r.vah) + '</td><td>' + (r.vwap != null ? n2(r.vwap) : '—') + '</td><td>' + esc(r.location.replace(' value area', ' VA')) + '</td></tr>';
       });
-      h += '</tbody></table></div><div style="margin-top:10px">' + commentsHtml(d.comments) + '</div>';
+      h += '</tbody></table></div>';
+      if (d.setup) {
+        var plans = d.setup.mode === 'directional' ? [d.setup] : (d.setup.plans || []);
+        h += '<div class="mv-lbl" style="margin:12px 0 4px">ORDER-FLOW TRADE SETUP (Entry / SL / TP)</div>';
+        if (!plans.length) h += '<div style="font-size:12.5px;color:#5b5648">' + esc(d.setup.note) + '</div>';
+        else if (d.setup.mode === 'range') h += '<div style="font-size:12px;color:#5b5648;margin-bottom:4px">' + esc(d.setup.note) + '</div>';
+        plans.forEach(function(p) {
+          var pc = p.side === 'LONG' ? '#1a7f4b' : '#c0392b';
+          h += '<div style="font-size:13px;margin:6px 0 2px"><b style="color:' + pc + '">' + esc(p.side) + '</b> — ' + esc(p.entryType) + '</div>' +
+            '<div class="mv-sum-row" style="margin:4px 0 4px;grid-template-columns:repeat(auto-fit,minmax(105px,1fr))">' +
+            '<div class="mv-sum-box"><div class="mv-lbl">ENTRY</div><b>' + n2(p.entry) + '</b></div>' +
+            '<div class="mv-sum-box short"><div class="mv-lbl">STOP LOSS</div><b>' + n2(p.sl) + '</b></div>' +
+            '<div class="mv-sum-box buy"><div class="mv-lbl">TP1 (' + n2(p.rr1, 1) + 'R)</div><b>' + n2(p.tp1) + '</b></div>' +
+            '<div class="mv-sum-box buy"><div class="mv-lbl">TP2 (' + n2(p.rr2, 1) + 'R)</div><b>' + n2(p.tp2) + '</b></div></div>' +
+            '<div style="font-size:11.5px;color:#5b5648;margin-bottom:6px">' + esc(p.trigger) + '</div>';
+        });
+      }
+      h += '<div style="margin-top:10px">' + commentsHtml(d.comments) + '</div>';
       return h;
     }
     function renderPlan(d) {
