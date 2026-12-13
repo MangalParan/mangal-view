@@ -6583,9 +6583,14 @@ def _dash_report_pdf(tv):
         f_mc = ex.submit(_dash_mcone, tv); f_vf = ex.submit(_dash_volforecast, tv); f_se = ex.submit(_dash_seasonality, tv)
         f_pa = ex.submit(_dash_patterns, tv); f_gp = ex.submit(_dash_gaps, tv)
         f_gs = ex.submit(_dash_gammascalp, tv)
+        f_sc = ex.submit(_dash_scalping, tv); f_hf = ex.submit(_dash_hft, tv)
         mcr = f_mc.result(); vfr = f_vf.result(); ser = f_se.result(); par = f_pa.result(); gpr = f_gp.result()
         try: gsr = f_gs.result()
         except Exception: gsr = None
+        try: scr = f_sc.result()
+        except Exception: scr = None
+        try: hfr = f_hf.result()
+        except Exception: hfr = None
     if not any(out.values()):
         return None
     tp = _dash_tradeplan(tv, overall=ov, algo=al, sent=se, flow=fl)
@@ -6846,6 +6851,29 @@ def _dash_report_pdf(tv):
         pdf.mono('%-7s %-14s %8s %10s %12s' % ('Move', 'Spot', 'Delta', 'Hedge pos', 'Action'),
                  ['%+5.1fs %-14s %+8.2f %+10.2f %12s' % (l['k'], _pf(l['spot']), l['delta'], l['hedgePos'], l['action']) for l in gsr['ladder']], 7)
         for c in gsr['comments']:
+            pdf.para(c['text'], 8.4, label=c['title'])
+
+    def plan_rows(plans):
+        pdf.mono('%-7s %-26s %10s %10s %10s %10s' % ('Side', 'Setup', 'Entry', 'Stop', 'TP1', 'TP2'),
+                 ['%-7s %-26s %10s %10s %10s %10s' % (p['side'], p['label'][:26], _pf(p['entry']), _pf(p['sl']), _pf(p['tp1']), _pf(p['tp2'])) + ('  <- ACTIVE' if p['active'] else '') for p in plans], 7)
+
+    # 18) scalping
+    if scr:
+        pdf.heading('18. Scalping (5m)')
+        pdf.para(scr['decision'], 9.5, colr('BULL' if scr['active'] and scr['plans'][0]['side'] == 'LONG' else ('BEAR' if scr['active'] else 'X')), bold=True)
+        plan_rows(scr['plans'])
+        for p in scr['plans'][:3]:
+            pdf.para(p['entryType'] + ' - ' + p['trigger'], 8.2, label=p['side'] + ' ' + p['label'])
+        for c in scr['comments']:
+            pdf.para(c['text'], 8.4, label=c['title'])
+
+    # 19) high-frequency
+    if hfr:
+        pdf.heading('19. High-frequency / micro-structure (1m)')
+        pdf.para(hfr['decision'], 9.5, colr('BULL' if hfr['edge'] else 'BEAR'), bold=True)
+        plan_rows(hfr['plans'])
+        pdf.mono('%-34s %-8s %s' % ('Strategy', 'Viable', 'Evidence'), ['%-34s %-8s %s' % (x['name'][:34], 'possible' if x['ok'] else 'no', x['note'][:70]) for x in hfr['strategies']], 6.8)
+        for c in hfr['comments']:
             pdf.para(c['text'], 8.4, label=c['title'])
 
     pdf.space(8)
@@ -8340,6 +8368,587 @@ def dashboard_gammascalp():
         return jsonify({'success': False, 'error': 'Gamma scalping model failed: ' + str(e)[:200]}), 500
     if not r:
         return jsonify({'success': False, 'error': 'Not enough candle history for ' + tv}), 502
+    r.update({'success': True, 'tvSymbol': tv})
+    return jsonify(r)
+
+# --- Symbol tab: Scalping (5m), High-frequency / micro-structure (1m) and Position sizing. ---
+_SC_MAX_HOLD = 12            # scalp time stop, in 5m bars (1 hour)
+
+def _sc_ema(vals, n):
+    k = 2.0 / (n + 1); out = []; e = None
+    for v in vals:
+        e = v if e is None else e + k * (v - e)
+        out.append(e)
+    return out
+
+def _sc_rsi(closes, n=7):
+    out = [None] * len(closes)
+    if len(closes) <= n:
+        return out
+    g = l = 0.0
+    for i in range(1, n + 1):
+        d = closes[i] - closes[i - 1]; g += max(d, 0.0); l += max(-d, 0.0)
+    g /= n; l /= n
+    out[n] = 100.0 if l == 0 else 100 - 100 / (1 + g / l)
+    for i in range(n + 1, len(closes)):
+        d = closes[i] - closes[i - 1]
+        g = (g * (n - 1) + max(d, 0.0)) / n; l = (l * (n - 1) + max(-d, 0.0)) / n
+        out[i] = 100.0 if l == 0 else 100 - 100 / (1 + g / l)
+    return out
+
+def _sc_prep(cd):
+    n = len(cd)
+    cl = [c['close'] for c in cd]; hi = [c['high'] for c in cd]; lo = [c['low'] for c in cd]; op = [c['open'] for c in cd]
+    vo = [float(c.get('volume') or 0) for c in cd]
+    vw = []; pv = sv = 0.0; day = None
+    for i, c in enumerate(cd):
+        d = int(c['time'] // 86400)
+        if d != day:
+            day = d; pv = sv = 0.0
+        tp = (c['high'] + c['low'] + c['close']) / 3.0
+        w = vo[i] if vo[i] > 0 else 1.0
+        pv += tp * w; sv += w
+        vw.append(pv / sv)
+    bbm, bbu, bbd, bbw, rv, hh, ll, er = [None] * n, [None] * n, [None] * n, [None] * n, [None] * n, [None] * n, [None] * n, [None] * n
+    for i in range(20, n):
+        w = cl[i - 19:i + 1]; m = sum(w) / 20.0
+        sd = (sum((x - m) ** 2 for x in w) / 20.0) ** 0.5
+        bbm[i], bbu[i], bbd[i] = m, m + 2 * sd, m - 2 * sd
+        bbw[i] = (4 * sd / m) if m else None
+        av = sum(vo[i - 20:i]) / 20.0
+        rv[i] = (vo[i] / av) if av > 0 else None
+        hh[i] = max(hi[i - 20:i]); ll[i] = min(lo[i - 20:i])
+        path = sum(abs(cl[j] - cl[j - 1]) for j in range(i - 19, i + 1))
+        er[i] = (abs(cl[i] - cl[i - 20]) / path) if path > 0 else 0.0
+    return {'n': n, 'cl': cl, 'hi': hi, 'lo': lo, 'op': op, 'vo': vo, 'e9': _sc_ema(cl, 9), 'e21': _sc_ema(cl, 21), 'e50': _sc_ema(cl, 50),
+            'rsi': _sc_rsi(cl, 7), 'atr': _bt_atr_series(cd), 'vw': vw, 'bbm': bbm, 'bbu': bbu, 'bbd': bbd, 'bbw': bbw, 'rv': rv, 'hh': hh, 'll': ll, 'er': er,
+            'hasVol': sum(1 for v in vo if v > 0) > 0.8 * n}
+
+def _sc_trend(cd):
+    """+1 / -1 / 0 from EMA9 vs EMA21 on a higher timeframe."""
+    if not cd or len(cd) < 30:
+        return 0
+    cl = [c['close'] for c in cd]; a = _bt_atr_series(cd)[-1] or 0.0
+    d = _sc_ema(cl, 9)[-1] - _sc_ema(cl, 21)[-1]
+    return 1 if d > 0.1 * a else (-1 if d < -0.1 * a else 0)
+
+def _sc_eval(P, i):
+    """Scalp signal at bar i -> (side, setup) or None. Used by both the live read and the backtest."""
+    if i < 55 or not P['atr'][i] or P['hh'][i] is None:
+        return None
+    cl, op, hi, lo = P['cl'], P['op'], P['hi'], P['lo']
+    a = P['atr'][i]; c = cl[i]
+    slope = P['e50'][i] - P['e50'][i - 6]
+    htf = 1 if slope > 0.3 * a else (-1 if slope < -0.3 * a else 0)
+    up = P['e9'][i] > P['e21'][i] and c > P['vw'][i]
+    dn = P['e9'][i] < P['e21'][i] and c < P['vw'][i]
+    rv, er, rsi = P['rv'][i], P['er'][i], P['rsi'][i]
+    rng = hi[i] - lo[i]; pos = (c - lo[i]) / rng if rng > 0 else 0.5
+    vol_ok = (rv is None) or rv >= 1.2
+    if rng >= 0.9 * a and vol_ok:
+        if c > P['hh'][i] and pos >= 0.7 and htf >= 0:
+            return ('LONG', 'Breakout')
+        if c < P['ll'][i] and pos <= 0.3 and htf <= 0:
+            return ('SHORT', 'Breakout')
+    if rsi is not None:
+        if up and htf >= 0 and min(lo[i - 2:i + 1]) <= P['e21'][i] + 0.15 * a and c > P['e9'][i] and c > op[i] and 40 <= rsi <= 68:
+            return ('LONG', 'Trend pullback')
+        if dn and htf <= 0 and max(hi[i - 2:i + 1]) >= P['e21'][i] - 0.15 * a and c < P['e9'][i] and c < op[i] and 32 <= rsi <= 60:
+            return ('SHORT', 'Trend pullback')
+        if er is not None and er < 0.25 and htf == 0:
+            if rsi <= 22 and c <= P['bbd'][i] + 0.05 * a:
+                return ('LONG', 'Range fade')
+            if rsi >= 78 and c >= P['bbu'][i] - 0.05 * a:
+                return ('SHORT', 'Range fade')
+    return None
+
+def _sc_levels(P, i, sg, entry):
+    a = P['atr'][i]
+    if sg > 0:
+        dist = entry - min(P['lo'][i - 2:i + 1]) + 0.1 * a
+    else:
+        dist = max(P['hi'][i - 2:i + 1]) - entry + 0.1 * a
+    dist = max(0.7 * a, min(1.6 * a, dist))
+    return entry - sg * dist, entry + sg * dist, entry + sg * 2 * dist, dist
+
+def _sc_backtest(cd, P, cost_pct=_BT_COST_PCT):
+    n = len(cd); hi, lo, cl = P['hi'], P['lo'], P['cl']; trades = []; i = 55
+    while i < n - 2:
+        s = _sc_eval(P, i)
+        if not s:
+            i += 1; continue
+        side, setup = s; sg = 1 if side == 'LONG' else -1
+        e = cd[i + 1]['open']
+        sl, tp1, tp2, dist = _sc_levels(P, i, sg, e)
+        stage, r, cur, exit_j = 0, 0.0, sl, None
+        last_j = min(n - 1, i + _SC_MAX_HOLD)
+        for j in range(i + 1, last_j + 1):
+            hs = (lo[j] <= cur) if sg > 0 else (hi[j] >= cur)
+            h1 = (hi[j] >= tp1) if sg > 0 else (lo[j] <= tp1)
+            h2 = (hi[j] >= tp2) if sg > 0 else (lo[j] <= tp2)
+            if stage == 0:
+                if hs:
+                    r = -1.0; exit_j = j; break
+                if h1:
+                    stage = 1; r = 0.5; cur = e
+                    if h2:
+                        r += 1.0; exit_j = j; break
+            else:
+                if hs:
+                    exit_j = j; break
+                if h2:
+                    r += 1.0; exit_j = j; break
+        if exit_j is None:
+            exit_j = last_j
+            rem = (cl[last_j] - e) * sg / dist
+            r = rem if stage == 0 else 0.5 + 0.5 * rem
+        cost_r = 2 * cost_pct / 100.0 * e / dist
+        trades.append({'setup': setup, 'side': side, 'r': r, 'rn': r - cost_r})
+        i = exit_j + 1
+    def agg(tr):
+        if not tr:
+            return None
+        w = [t['rn'] for t in tr if t['rn'] > 0]; l = [-t['rn'] for t in tr if t['rn'] <= 0]
+        streak = cur_s = 0
+        for t in tr:
+            cur_s = cur_s + 1 if t['rn'] <= 0 else 0; streak = max(streak, cur_s)
+        return {'n': len(tr), 'winPct': round(len(w) / len(tr) * 100), 'avgR': round(sum(t['r'] for t in tr) / len(tr), 2), 'avgRNet': round(sum(t['rn'] for t in tr) / len(tr), 2),
+                'pf': round(sum(w) / sum(l), 2) if l and sum(l) > 0 else None, 'maxLossStreak': streak, 'totalRNet': round(sum(t['rn'] for t in tr), 1)}
+    by = {}
+    for t in trades:
+        by.setdefault(t['setup'], []).append(t)
+    return {'all': agg(trades), 'bySetup': {k: agg(v) for k, v in by.items()}, 'bars': n, 'days': round(n / 78.0, 1)}
+
+def _dash_scalping(tv):
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+    with _TPE(max_workers=3) as ex:
+        f5 = ex.submit(_dash_candles, tv, '5m'); f15 = ex.submit(_dash_candles, tv, '15m'); f1h = ex.submit(_dash_candles, tv, '1h')
+        c5, c15, c1h = f5.result(), f15.result(), f1h.result()
+    if not c5 or len(c5) < 90:
+        return None
+    P = _sc_prep(c5); i = P['n'] - 1
+    c = P['cl'][i]; a = P['atr'][i] or 0.0
+    if a <= 0 or c <= 0:
+        return None
+    t15, t1h = _sc_trend(c15), _sc_trend(c1h)
+    t5 = 1 if (P['e9'][i] > P['e21'][i] and c > P['vw'][i]) else (-1 if (P['e9'][i] < P['e21'][i] and c < P['vw'][i]) else 0)
+    bias_n = t5 * 2 + t15 + t1h
+    bias = 'BULLISH' if bias_n >= 2 else ('BEARISH' if bias_n <= -2 else 'NEUTRAL')
+    bt = _sc_backtest(c5, P)
+    sig = _sc_eval(P, i)
+    rsi = P['rsi'][i]; rv = P['rv'][i]; er = P['er'][i]
+    bbw = [x for x in P['bbw'][20:] if x is not None]
+    bbw_pct = round(sum(1 for x in bbw if x <= P['bbw'][i]) / len(bbw) * 100) if (bbw and P['bbw'][i] is not None) else None
+    r2 = lambda v: round(v, 2)
+    def plan(sg, entry, setup, etype, trigger, active, kind):
+        sl, tp1, tp2, dist = _sc_levels(P, i, sg, entry)
+        return {'side': 'LONG' if sg > 0 else 'SHORT', 'label': setup, 'kind': kind, 'active': active, 'entryType': etype, 'entry': r2(entry), 'sl': r2(sl), 'tp1': r2(tp1), 'tp2': r2(tp2),
+                'risk': r2(dist), 'riskBps': round(dist / entry * 1e4, 1), 'rr1': 1.0, 'rr2': 2.0, 'trigger': trigger}
+    plans = []
+    if sig:
+        sg = 1 if sig[0] == 'LONG' else -1
+        trg = {'Breakout': 'Price closed beyond the prior 20-bar %s on expanded range%s - enter on the next bar open, skip if it gaps more than 0.5 ATR past the level.' % ('high' if sg > 0 else 'low', ' and volume'),
+               'Trend pullback': 'Price tagged the EMA21 zone inside an EMA9>EMA21 trend and closed back %s EMA9 with a %s candle - enter on the next bar open.' % ('above' if sg > 0 else 'below', 'green' if sg > 0 else 'red'),
+               'Range fade': 'Choppy regime (efficiency ratio %.2f) with RSI(7) %.0f stretched through the Bollinger band - fade back toward the mid-band.' % (er if er is not None else 0, rsi if rsi is not None else 0)}[sig[1]]
+        plans.append(plan(sg, c, sig[1], 'MARKET at the next 5m open (~%.2f)' % c, trg, True, 'signal'))
+    else:
+        hh, ll, e21 = P['hh'][i], P['ll'][i], P['e21'][i]
+        if bias == 'BULLISH' or t5 > 0:
+            if c - e21 > 0.3 * a:
+                plans.append(plan(1, e21, 'Trend pullback', 'BUY LIMIT at the EMA21 (%.2f)' % e21, 'Wait for a dip into EMA21 then a green 5m close back above EMA9 (RSI 40-68). Cancel if price closes under VWAP.', False, 'conditional'))
+            plans.append(plan(1, hh + 0.1 * a, 'Breakout', 'BUY STOP above the 20-bar high (%.2f)' % hh, 'Take it only on a 5m close above the high with range >= 0.9 ATR%s.' % (' and volume >= 1.2x average' if P['hasVol'] else ''), False, 'conditional'))
+            plans.append(plan(-1, ll - 0.1 * a, 'Breakdown (counter-trend)', 'SELL STOP below the 20-bar low (%.2f)' % ll, 'Counter-trend: halve the size; only on a decisive close below the low with volume.', False, 'conditional'))
+        elif bias == 'BEARISH' or t5 < 0:
+            if e21 - c > 0.3 * a:
+                plans.append(plan(-1, e21, 'Trend pullback', 'SELL LIMIT at the EMA21 (%.2f)' % e21, 'Wait for a bounce into EMA21 then a red 5m close back below EMA9 (RSI 32-60). Cancel if price closes above VWAP.', False, 'conditional'))
+            plans.append(plan(-1, ll - 0.1 * a, 'Breakdown', 'SELL STOP below the 20-bar low (%.2f)' % ll, 'Take it only on a 5m close below the low with range >= 0.9 ATR%s.' % (' and volume >= 1.2x average' if P['hasVol'] else ''), False, 'conditional'))
+            plans.append(plan(1, hh + 0.1 * a, 'Breakout (counter-trend)', 'BUY STOP above the 20-bar high (%.2f)' % hh, 'Counter-trend: halve the size; only on a decisive close above the high with volume.', False, 'conditional'))
+        else:
+            plans.append(plan(1, hh + 0.1 * a, 'Breakout', 'BUY STOP above the 20-bar high (%.2f)' % hh, 'Range-bound: act only on a 5m close above the high with expanded range%s.' % (' and volume' if P['hasVol'] else ''), False, 'conditional'))
+            plans.append(plan(-1, ll - 0.1 * a, 'Breakdown', 'SELL STOP below the 20-bar low (%.2f)' % ll, 'Range-bound: act only on a 5m close below the low with expanded range%s.' % (' and volume' if P['hasVol'] else ''), False, 'conditional'))
+    # confirmations (long-side agnostic: count agreement with the plan's side)
+    first = plans[0]; sgp = 1 if first['side'] == 'LONG' else -1
+    conf = [('5m EMA9/21 + VWAP', t5 * sgp > 0), ('15m trend', t15 * sgp > 0), ('1h trend', t1h * sgp > 0),
+            ('Momentum (RSI7 %s50)' % ('>' if sgp > 0 else '<'), rsi is not None and (rsi - 50) * sgp > 0),
+            ('Volume >= 1.0x avg', (rv is not None and rv >= 1.0) if P['hasVol'] else False),
+            ('Backtest expectancy > 0', bool(bt['bySetup'].get(first['label'].split(' (')[0]) and bt['bySetup'][first['label'].split(' (')[0]]['avgRNet'] > 0))]
+    nconf = sum(1 for _, ok in conf if ok)
+    if sig:
+        decision = '%s SCALP - %s (%d of 6 confirmations)' % (sig[0], sig[1], nconf)
+    else:
+        decision = 'NO ACTIVE SCALP SIGNAL - %s bias, wait for a trigger' % bias.lower()
+    # cost viability
+    rt_bps = 2 * _BT_COST_PCT * 100
+    risk_bps = first['riskBps']; cost_r = rt_bps / risk_bps if risk_bps else 9
+    allb = bt['all']
+    C = []
+    C.append({'title': 'Scalping verdict', 'text': '%s on %s (5-minute chart, last %.2f). %s' % (decision, tv, c,
+             ('The signal fired on the latest bar - the plan below is live.' if sig else 'No setup is complete right now; the conditional plans below give the exact levels at which one would trigger.'))})
+    C.append({'title': 'Trend & momentum', 'text': '5m: EMA9 %.2f %s EMA21 %.2f, price %s VWAP %.2f, RSI(7) %s. Higher timeframes: 15m %s, 1h %s. Net bias: %s.' % (
+        P['e9'][i], '>' if P['e9'][i] > P['e21'][i] else '<', P['e21'][i], 'above' if c > P['vw'][i] else 'below', P['vw'][i], ('%.0f' % rsi) if rsi is not None else 'n/a',
+        {1: 'up', -1: 'down', 0: 'flat'}[t15], {1: 'up', -1: 'down', 0: 'flat'}[t1h], bias.lower())})
+    C.append({'title': 'Volatility & regime', 'text': '5m ATR(14) %.2f (%.1f bps of price). Efficiency ratio %s -> %s. Bollinger band width is at the %s percentile of the sample%s. Relative volume %s.' % (
+        a, a / c * 1e4, ('%.2f' % er) if er is not None else 'n/a', ('trending - favour breakouts and pullbacks' if (er or 0) > 0.35 else ('choppy - favour range fades, avoid breakouts' if (er or 0) < 0.2 else 'mixed')),
+        ('%d%%' % bbw_pct) if bbw_pct is not None else 'n/a', ' (a squeeze - expansion likely)' if (bbw_pct is not None and bbw_pct <= 20) else (' (expanded)' if (bbw_pct is not None and bbw_pct >= 80) else ''),
+        ('%.1fx average' % rv) if rv is not None else 'unavailable (no volume feed)')})
+    C.append({'title': 'Entry / SL / TP logic', 'text': 'Stop = beyond the last 3-bar swing plus 0.1 ATR, clamped to 0.7-1.6 ATR (here %.2f, %.1f bps). TP1 = 1R, TP2 = 2R. Manage: sell half at TP1 and move the stop to breakeven, run the rest to TP2, and exit at market if neither level is hit within %d bars (1 hour) - scalps that stall lose their edge.' % (first['risk'], risk_bps, _SC_MAX_HOLD)})
+    C.append({'title': 'Cost check', 'text': 'Round-trip cost assumed %.0f bps (%.2f%% per side brokerage + slippage). With a %.1f bps stop, costs eat %.0f%% of 1R. %s' % (
+        rt_bps, _BT_COST_PCT, risk_bps, cost_r * 100,
+        ('This is workable.' if cost_r < 0.15 else ('Costs are significant - use limit orders and a low-cost broker, or scalp a wider-range instrument.' if cost_r < 0.3 else 'Costs are too large relative to the stop - scalping this symbol on 5m is not worthwhile.')))})
+    if allb:
+        bs = '; '.join('%s: %d trades, %d%% win, %+.2fR net' % (k, v['n'], v['winPct'], v['avgRNet']) for k, v in bt['bySetup'].items())
+        C.append({'title': 'Backtest of these exact rules', 'text': 'Over the last %d bars (~%.1f sessions) the rules took %d trades: win rate %d%%, average %+.2fR gross / %+.2fR net of costs, profit factor %s, worst losing streak %d. By setup - %s.%s' % (
+            bt['bars'], bt['days'], allb['n'], allb['winPct'], allb['avgR'], allb['avgRNet'], allb['pf'] if allb['pf'] is not None else 'n/a', allb['maxLossStreak'], bs,
+            ' SAMPLE IS SMALL (<30 trades) - treat as indicative, not proof.' if allb['n'] < 30 else '')})
+    else:
+        C.append({'title': 'Backtest of these exact rules', 'text': 'The rules produced no trades in the available history (~%.1f sessions), so there is no evidence either way.' % bt['days']})
+    C.append({'title': 'Risks', 'text': 'News spikes and gaps skip stops; the last 5m bar is still forming so a signal can disappear before the close; slippage on market orders is larger in thin hours; avoid the first and last 5 minutes of a session and scheduled data releases. Risk no more than 0.5-1% of capital per scalp (see Position size).'})
+    C.append({'title': 'Method', 'text': 'Deterministic rules on ~%d five-minute candles from TradingView (EMA9/21/50, session VWAP, RSI(7), Bollinger(20,2), ATR(14), efficiency ratio, 20-bar breakout levels, relative volume). The backtest assumes entry at the next bar open, stop-first on ambiguous bars and %.2f%% cost per side. Educational model, not financial advice.' % (P['n'], _BT_COST_PCT)})
+    return {'decision': decision, 'bias': bias, 'last': r2(c), 'atr': r2(a), 'atrBps': round(a / c * 1e4, 1), 'rsi': round(rsi) if rsi is not None else None, 'er': round(er, 2) if er is not None else None,
+            'bbwPct': bbw_pct, 'rv': round(rv, 2) if rv is not None else None, 'vwap': r2(P['vw'][i]), 'ema9': r2(P['e9'][i]), 'ema21': r2(P['e21'][i]),
+            'align': {'5m': t5, '15m': t15, '1h': t1h}, 'confirmations': [{'name': k, 'ok': ok} for k, ok in conf], 'nconf': nconf,
+            'active': bool(sig), 'plans': plans, 'backtest': bt, 'costR': round(cost_r, 2), 'rtCostBps': round(rt_bps, 1), 'comments': C}
+
+@app.route('/api/dashboard/scalping', methods=['GET'])
+@login_required
+def dashboard_scalping():
+    import re as _re
+    tv = (request.args.get('tv') or '').strip().upper()
+    if not _re.fullmatch(_DASH_TV_SYM_RE, tv):
+        return jsonify({'success': False, 'error': 'Run Analyse first'}), 400
+    try:
+        r = _dash_scalping(tv)
+    except Exception as e:
+        return jsonify({'success': False, 'error': 'Scalping analysis failed: ' + str(e)[:200]}), 500
+    if not r:
+        return jsonify({'success': False, 'error': 'Not enough 5-minute candle history for ' + tv}), 502
+    r.update({'success': True, 'tvSymbol': tv})
+    return jsonify(r)
+
+# ---- High-frequency (micro-structure) analysis on 1-minute bars ----
+def _hf_corr(x, y):
+    n = len(x)
+    if n < 8:
+        return None
+    mx = sum(x) / n; my = sum(y) / n
+    sxx = sum((a - mx) ** 2 for a in x); syy = sum((b - my) ** 2 for b in y)
+    if sxx <= 0 or syy <= 0:
+        return None
+    return sum((a - mx) * (b - my) for a, b in zip(x, y)) / (sxx * syy) ** 0.5
+
+def _hf_pct(vals, p):
+    if not vals:
+        return 0.0
+    s = sorted(vals); k = (len(s) - 1) * p / 100.0; f = int(k); c = min(f + 1, len(s) - 1)
+    return s[f] + (s[c] - s[f]) * (k - f)
+
+def _dash_hft(tv, fee_bps=1.0):
+    cd = _dash_candles(tv, '1m')
+    if not cd or len(cd) < 120:
+        return None
+    n = len(cd)
+    cl = [c['close'] for c in cd]; hi = [c['high'] for c in cd]; lo = [c['low'] for c in cd]; vo = [float(c.get('volume') or 0) for c in cd]
+    if min(cl) <= 0 or min(lo) <= 0:
+        return None
+    px = sum(cl) / n
+    rb = [0.0] + [(cl[i] / cl[i - 1] - 1) * 1e4 for i in range(1, n)]
+    dp = [cl[i] - cl[i - 1] for i in range(1, n)]
+    mdp = sum(dp) / len(dp)
+    cov1 = sum((dp[i] - mdp) * (dp[i - 1] - mdp) for i in range(1, len(dp))) / (len(dp) - 1)
+    roll = (2 * (-cov1) ** 0.5 / px * 1e4) if cov1 < 0 else 0.0
+    kk = 3 - 2 * 2 ** 0.5; css = []
+    for i in range(1, n):
+        b = math.log(hi[i] / lo[i]) ** 2 + math.log(hi[i - 1] / lo[i - 1]) ** 2
+        g = math.log(max(hi[i], hi[i - 1]) / min(lo[i], lo[i - 1])) ** 2
+        al = ((2 * b) ** 0.5 - b ** 0.5) / kk - (g / kk) ** 0.5
+        css.append(max(2 * (math.exp(al) - 1) / (1 + math.exp(al)), 0.0))
+    cs = sum(css) / len(css) * 1e4 if css else 0.0
+    spread = max(roll, cs, 0.3)
+    rt = 2 * fee_bps + spread                     # round-trip cost in bps
+    atr1 = _bt_atr_series(cd)[-1] or 0.0
+    if atr1 <= 0:
+        return None
+    qs = _q_stats(rb[1:]) or (0, 0, 0, 0)
+    sd1 = qs[1]
+    ac = [_q_autocorr(rb[1:], L) for L in (1, 2, 3)]
+    bound = 2.0 / (n ** 0.5)
+    r5 = [sum(rb[i - 4:i + 1]) for i in range(5, n)]
+    m5 = sum(r5) / len(r5); v5 = sum((x - m5) ** 2 for x in r5) / (len(r5) - 1)
+    vr5 = v5 / (5 * sd1 ** 2) if sd1 > 0 else None
+    has_vol = sum(1 for v in vo if v > 0) > 0.8 * n
+    clv = [((cl[i] - lo[i]) - (hi[i] - cl[i])) / (hi[i] - lo[i]) if hi[i] > lo[i] else 0.0 for i in range(n)]
+    ofi = [clv[i] * (vo[i] if has_vol else 1.0) for i in range(n)]
+    sm = [sum(ofi[max(0, i - 2):i + 1]) / len(ofi[max(0, i - 2):i + 1]) for i in range(n)]
+    z = [0.0] * n
+    for i in range(40, n):
+        w = sm[i - 40:i]; m = sum(w) / 40.0; s = (sum((x - m) ** 2 for x in w) / 40.0) ** 0.5
+        z[i] = (sm[i] - m) / s if s > 0 else 0.0
+    def fwd(i, H):
+        return sum(rb[i + 1:i + 1 + H])
+    decay = []
+    for H in (1, 2, 3, 5, 10):
+        cc = _hf_corr([z[i] for i in range(40, n - H)], [fwd(i, H) for i in range(40, n - H)])
+        decay.append({'h': H, 'corr': round(cc, 3) if cc is not None else None})
+    c1 = decay[0]['corr'] or 0.0
+    half = next((d['h'] for d in decay[1:] if d['corr'] is not None and abs(d['corr']) < abs(c1) / 2), None)
+    lo_i, hi_i = 40, n - 11
+    split = lo_i + int(0.6 * (hi_i - lo_i))
+    def run(a, b, H, sign, thr):
+        res = []; i = a
+        while i < b:
+            if abs(z[i]) >= thr:
+                res.append(sign * (1 if z[i] > 0 else -1) * fwd(i, H)); i += H + 1
+            else:
+                i += 1
+        return res
+    def st(res):
+        if not res:
+            return None
+        m = sum(res) / len(res)
+        sd = (sum((x - m) ** 2 for x in res) / (len(res) - 1)) ** 0.5 if len(res) > 1 else 0.0
+        return {'n': len(res), 'hitPct': round(sum(1 for x in res if x - rt > 0) / len(res) * 100), 'grossBps': round(m, 2), 'netBps': round(m - rt, 2),
+                't': round(m / (sd / len(res) ** 0.5), 2) if sd > 0 else None}
+    best = None; grid = []
+    for H in (1, 2, 3, 5):
+        for sign in (1, -1):
+            for thr in (1.0, 1.5):
+                tr = run(lo_i, split, H, sign, thr)
+                s_ = st(tr)
+                if s_ and s_['n'] >= 10:
+                    grid.append((s_['netBps'], H, sign, thr, s_))
+    if grid:
+        grid.sort(key=lambda g_: -g_[0])
+        _, bH, bS, bT, trs = grid[0]
+        best = {'H': bH, 'sign': bS, 'thr': bT}
+    else:
+        bH, bS, bT, trs = 3, (1 if c1 >= 0 else -1), 1.0, None
+    oos = st(run(split, hi_i, bH, bS, bT))
+    edge = bool(best and oos and oos['n'] >= 8 and oos['netBps'] > 0 and trs and trs['netBps'] > 0)
+    mode = 'order-flow momentum (follow the imbalance)' if bS > 0 else 'order-flow reversion (fade the imbalance)'
+    # data-derived distances from every historical signal of the chosen rule
+    mfe = []; mae = []; i = lo_i
+    while i < n - 1 - bH:
+        if abs(z[i]) >= bT:
+            sg = bS * (1 if z[i] > 0 else -1)
+            hh_, ll_ = max(hi[i + 1:i + 1 + bH]), min(lo[i + 1:i + 1 + bH])
+            if sg > 0:
+                mfe.append(max(hh_ - cl[i], 0.0)); mae.append(max(cl[i] - ll_, 0.0))
+            else:
+                mfe.append(max(cl[i] - ll_, 0.0)); mae.append(max(hh_ - cl[i], 0.0))
+            i += bH + 1
+        else:
+            i += 1
+    if len(mfe) >= 12:
+        sld = max(0.6 * atr1, min(1.5 * atr1, _hf_pct(mae, 80)))
+        t1 = max(0.5 * atr1, _hf_pct(mfe, 50)); t2 = max(_hf_pct(mfe, 75), t1 * 1.5)
+        pT1 = round(sum(1 for x in mfe if x >= t1) / len(mfe) * 100); pSL = round(sum(1 for x in mae if x >= sld) / len(mae) * 100)
+        src = 'derived from %d historical signals (median / 75th-percentile favourable excursion, 80th-percentile adverse excursion)' % len(mfe)
+    else:
+        sld, t1, t2 = atr1, atr1, 2 * atr1; pT1 = pSL = None
+        src = 'ATR-based (too few historical signals to derive distances)'
+    last = cl[-1]; zl = z[-1]
+    def plan(sg, entry, active, trig):
+        return {'side': 'LONG' if sg > 0 else 'SHORT', 'label': 'Order-flow ' + ('momentum' if bS > 0 else 'reversion'), 'kind': 'signal' if active else 'conditional', 'active': active,
+                'entryType': 'Limit at %.2f (or marketable limit if the signal is strong)' % entry, 'entry': round(entry, 2), 'sl': round(entry - sg * sld, 2), 'tp1': round(entry + sg * t1, 2), 'tp2': round(entry + sg * t2, 2),
+                'risk': round(sld, 2), 'riskBps': round(sld / entry * 1e4, 1), 'tp1Bps': round(t1 / entry * 1e4, 1), 'rr1': round(t1 / sld, 2), 'rr2': round(t2 / sld, 2), 'trigger': trig}
+    plans = []
+    if abs(zl) >= bT:
+        sg = bS * (1 if zl > 0 else -1)
+        plans.append(plan(sg, last, True, 'Imbalance z-score %+.2f breached +/-%.1f now: %s the %d-bar drift. Exit after %d minute(s) if neither TP1 nor SL is hit.' % (zl, bT, 'ride' if bS > 0 else 'fade', bH, bH)))
+    else:
+        for sgn in (1, -1):
+            sg = bS * sgn
+            plans.append(plan(sg, last, False, 'When the 3-bar imbalance z-score %s %+.1f (now %+.2f): %s. Exit after %d minute(s) if neither TP1 nor SL is hit.' % ('>=' if sgn > 0 else '<=', sgn * bT, zl, 'buyers dominate' if sgn > 0 else 'sellers dominate', bH)))
+    p0 = plans[0]
+    net_tp1 = p0['tp1Bps'] - rt
+    # strategy suitability
+    strat = []
+    strat.append({'name': 'Order-flow imbalance (momentum)', 'ok': bool(bS > 0 and edge), 'note': 'Imbalance->next-bar return correlation %+.3f; %s' % (c1, 'out-of-sample net %+.2f bps/trade' % oos['netBps'] if (oos and bS > 0) else 'not the winning direction in the test')})
+    strat.append({'name': 'Micro mean-reversion (fade)', 'ok': bool((bS < 0 and edge) or (ac[0] is not None and ac[0] < -bound and vr5 is not None and vr5 < 0.9)), 'note': 'lag-1 autocorr %s (noise band +/-%.2f), variance ratio(5) %s' % (('%+.2f' % ac[0]) if ac[0] is not None else 'n/a', bound, ('%.2f' % vr5) if vr5 else 'n/a')})
+    strat.append({'name': 'Market making (spread capture)', 'ok': bool(spread > 2 * fee_bps + 1.5), 'note': 'estimated spread %.1f bps vs %.1f bps of fees per round trip - %s' % (spread, 2 * fee_bps, 'spread is wide enough to quote, but adverse selection and queue position decide it' if spread > 2 * fee_bps + 1.5 else 'spread is too thin to cover fees without rebates / colocation')})
+    decision = ('TRADE ONLY WITH EDGE - %s, out-of-sample net %+.2f bps/trade' % (mode, oos['netBps'])) if edge else 'NO RELIABLE EDGE AFTER COSTS - levels shown only if you choose to trade anyway'
+    C = []
+    C.append({'title': 'High-frequency verdict', 'text': '%s. Based on %d one-minute bars (~%.1f hours) of %s. %s' % (decision, n, n / 60.0, tv,
+             ('The imbalance signal is active on the latest bar (z %+.2f).' % zl) if abs(zl) >= bT else ('No imbalance trigger right now (z %+.2f vs threshold %.1f).' % (zl, bT)))})
+    C.append({'title': 'Reality check', 'text': 'True high-frequency trading needs tick / order-book data, co-located servers and sub-millisecond execution; none of that is available from candle data or a retail broker. This module is a micro-structure analysis on 1-minute bars: it measures the costs, the short-horizon predictability and how fast it decays, then gives scalping-grade levels. Treat it as a very-short-horizon (1-5 minute) study, not an HFT engine.'})
+    C.append({'title': 'Micro-structure & costs', 'text': 'Estimated effective spread %.1f bps (Roll %.1f, Corwin-Schultz %.1f; bar data understates the true quoted spread). Fees/slippage assumed %.1f bps per side, so a round trip costs ~%.1f bps. 1-minute volatility %.1f bps (expected 5-minute move ~%.1f bps); ATR(14) on 1m = %.2f (%.1f bps). Return kurtosis %.1f %s.' % (
+        spread, roll, cs, fee_bps, rt, sd1, sd1 * 5 ** 0.5, atr1, atr1 / last * 1e4, qs[3], '(fat tails - bursts of volatility dominate; stops get skipped)' if qs[3] > 3 else '(near-normal)')})
+    C.append({'title': 'Return dynamics', 'text': 'Return autocorrelation at lags 1/2/3 = %s (noise band +/-%.2f). Variance ratio over 5 bars = %s %s.' % (
+        ' / '.join(('%+.2f' % x) if x is not None else 'n/a' for x in ac), bound, ('%.2f' % vr5) if vr5 else 'n/a',
+        '(>1 = momentum persists, <1 = bounces mean-revert)' if vr5 else '')})
+    C.append({'title': 'Order-flow imbalance & signal decay', 'text': 'Imbalance is the close-location-weighted %s of the last 3 bars, z-scored over 40 bars. Its correlation with the following return at 1/2/3/5/10 minutes is %s. %s' % (
+        'volume' if has_vol else 'range (no volume feed)', ' / '.join('%+.3f' % d['corr'] if d['corr'] is not None else 'n/a' for d in decay),
+        ('The signal fades by about %d minutes - act inside that window.' % half) if half else ('The signal does not decay quickly within 10 minutes.' if abs(c1) > 0.05 else 'The correlation is near zero, i.e. imbalance has little predictive power here.'))})
+    if trs and oos:
+        C.append({'title': 'Edge test (walk-forward)', 'text': 'Best rule found on the first 60%% of the sample: %s, hold %d bar(s), |z| >= %.1f. In-sample: %d trades, %.2f bps gross, %+.2f bps net. Out-of-sample (last 40%%): %d trades, win rate %d%%, %.2f bps gross, %+.2f bps net%s.%s' % (
+            mode, bH, bT, trs['n'], trs['grossBps'], trs['netBps'], oos['n'], oos['hitPct'], oos['grossBps'], oos['netBps'], (' (t = %.1f)' % oos['t']) if oos['t'] is not None else '',
+            ' It survives costs out-of-sample, but the sample is only a few hours - confirm on live paper trades first.' if edge else ' It does NOT survive costs out-of-sample, so there is no tradeable edge in this window.')})
+    else:
+        C.append({'title': 'Edge test (walk-forward)', 'text': 'Too few imbalance signals (<10) in the training window to test a rule reliably.'})
+    C.append({'title': 'Entry / SL / TP', 'text': 'Distances are %s: stop %.2f (%.1f bps), TP1 %.2f (%.1f bps, %s), TP2 %.2f.%s TP1 is worth %.1f bps against ~%.1f bps of cost, i.e. %s.' % (
+        src, sld, p0['riskBps'], t1, p0['tp1Bps'], ('hit in %d%% of past signals' % pT1) if pT1 is not None else 'ATR multiple', t2,
+        (' Historically the stop distance was exceeded in about %d%% of signals.' % pSL) if pSL is not None else '', p0['tp1Bps'], rt,
+        ('profitable only if executed with limit orders' if net_tp1 > 0 else 'NOT enough to cover costs - the trade loses money even when TP1 is hit'))})
+    C.append({'title': 'Execution notes', 'text': 'Use limit orders at the entry (a market order pays the full spread and erases the edge), cancel if not filled within the hold window, size small (each trade risks ~%.1f bps), cap trades per hour, and halt after 3 consecutive stops. Latency of even a few hundred milliseconds is fine here because the signal persists for ~%s minutes, but it will not work for queue-position or latency-arbitrage strategies.' % (p0['riskBps'], str(half) if half else '5+')})
+    C.append({'title': 'Method', 'text': 'Pure statistics on ~%d one-minute candles from TradingView: Roll (1984) and Corwin-Schultz (2012) spread estimators, return autocorrelation and variance ratio, close-location-value order-flow imbalance, lagged correlation decay, and a walk-forward parameter search (60%% train / 40%% test, non-overlapping trades, costs deducted). Educational model, not financial advice.' % n})
+    return {'decision': decision, 'edge': edge, 'mode': mode, 'last': round(last, 2), 'z': round(zl, 2), 'thr': bT, 'hold': bH,
+            'stats': {'spreadBps': round(spread, 1), 'rollBps': round(roll, 1), 'csBps': round(cs, 1), 'feeBps': fee_bps, 'rtCostBps': round(rt, 1), 'sd1Bps': round(sd1, 1), 'atr1': round(atr1, 3), 'atr1Bps': round(atr1 / last * 1e4, 1),
+                      'kurt': round(qs[3], 1), 'ac': [round(x, 3) if x is not None else None for x in ac], 'vr5': round(vr5, 2) if vr5 else None, 'bars': n, 'hasVol': has_vol},
+            'decay': decay, 'halfLife': half, 'train': trs, 'oos': oos, 'strategies': strat, 'plans': plans, 'comments': C}
+
+@app.route('/api/dashboard/hft', methods=['GET'])
+@login_required
+def dashboard_hft():
+    import re as _re
+    tv = (request.args.get('tv') or '').strip().upper()
+    if not _re.fullmatch(_DASH_TV_SYM_RE, tv):
+        return jsonify({'success': False, 'error': 'Run Analyse first'}), 400
+    try:
+        r = _dash_hft(tv)
+    except Exception as e:
+        return jsonify({'success': False, 'error': 'High-frequency analysis failed: ' + str(e)[:200]}), 500
+    if not r:
+        return jsonify({'success': False, 'error': 'Not enough 1-minute candle history for ' + tv}), 502
+    r.update({'success': True, 'tvSymbol': tv})
+    return jsonify(r)
+
+# ---- Position sizing from capital, risk % and margin requirement ----
+_PS_MAX_UTIL = 0.70          # never commit more than 70% of capital as margin (keeps a buffer)
+_PS_INDEX_ROOTS = ('NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'SENSEX', 'CNXFINANCE', 'NIFTYNXT50')
+
+def _ps_default_margin(tv):
+    ex, sym = tv.split(':', 1)
+    if ex in ('NSE', 'BSE'):
+        if any(sym.startswith(r) for r in _PS_INDEX_ROOTS):
+            return 12.0, 'index futures (SPAN + exposure, typically ~10-13%)'
+        return 20.0, 'NSE/BSE equity intraday MIS (~5x leverage; use 100 for delivery)'
+    if ex in ('NSEIX', 'NFO'):
+        return 12.0, 'index futures (typically ~10-13%)'
+    if ex == 'MCX':
+        return 8.0, 'MCX futures (typically 5-10%)'
+    if ex in ('NASDAQ', 'NYSE', 'AMEX'):
+        return 25.0, 'US equity intraday (4x day-trade buying power)'
+    if ex in ('BINANCE', 'BITSTAMP', 'COINBASE', 'BYBIT', 'KRAKEN', 'BITFINEX'):
+        return 10.0, 'crypto margin (~10x)'
+    return 5.0, 'FX / CFD / commodity (~20x leverage)'
+
+def _ps_calc(entry, sl, capital, risk_pct, margin_pct, lot):
+    dist = abs(entry - sl)
+    risk_amt = capital * risk_pct / 100.0
+    mpu = entry * margin_pct / 100.0
+    q_risk = risk_amt / dist if dist > 0 else 0.0
+    q_margin = capital * _PS_MAX_UTIL / mpu if mpu > 0 else 0.0
+    raw = min(q_risk, q_margin)
+    lots = int(raw / lot + 1e-9)
+    return {'qty': lots * lot, 'lots': lots, 'qRisk': q_risk, 'qMargin': q_margin, 'binding': 'risk' if q_risk <= q_margin else 'margin', 'dist': dist, 'mpu': mpu}
+
+def _dash_possize(tv, capital, risk_pct, margin_pct=None, lot=1.0, src='plan', entry=None, sl=None, tp1=None, tp2=None, side=None, cost_bps=6.0):
+    mlabel = 'your input'
+    if margin_pct is None:
+        margin_pct, mlabel = _ps_default_margin(tv)
+        mlabel = 'assumed: ' + mlabel
+    srcname = 'your entry / stop'
+    if entry is None or sl is None:
+        p = None
+        if src == 'scalp':
+            r = _dash_scalping(tv); srcname = 'Scalping plan'
+            p = (r['plans'][0] if r and r['plans'] else None)
+        elif src == 'hft':
+            r = _dash_hft(tv); srcname = 'High-frequency plan'
+            p = (r['plans'][0] if r and r['plans'] else None)
+        else:
+            r = _dash_tradeplan(tv); srcname = 'Trade plan'
+            p = ({'side': r['direction'], 'entry': r['plan']['entry'], 'sl': r['plan']['sl'], 'tp1': r['plan']['tp1'], 'tp2': r['plan']['tp2']} if (r and r.get('plan')) else None)
+        if not p:
+            return {'error': 'No %s is available for %s right now (the model says NO TRADE or lacks data). Enter your own entry and stop loss, or choose another source.' % (srcname, tv)}
+        entry, sl, tp1, tp2, side = p['entry'], p['sl'], p.get('tp1'), p.get('tp2'), p['side']
+    if side is None:
+        side = 'LONG' if sl < entry else 'SHORT'
+    sg = 1 if side == 'LONG' else -1
+    if (entry - sl) * sg <= 0:
+        return {'error': 'Stop loss must be %s the entry for a %s position.' % ('below' if sg > 0 else 'above', side)}
+    if tp1 is None:
+        tp1 = entry + sg * (entry - sl) * sg * 1.5
+    if tp2 is None:
+        tp2 = entry + sg * abs(entry - sl) * 3
+    c = _ps_calc(entry, sl, capital, risk_pct, margin_pct, lot)
+    dist, qty = c['dist'], c['qty']
+    one_lot_margin = lot * c['mpu']
+    warns = []
+    if qty <= 0:
+        need_cap_margin = one_lot_margin / _PS_MAX_UTIL
+        need_cap_risk = lot * dist / (risk_pct / 100.0)
+        why = ('one lot (%g units) needs %.2f of margin, more than %d%% of your capital' % (lot, one_lot_margin, _PS_MAX_UTIL * 100)) if c['binding'] == 'margin' else \
+              ('one lot (%g units) risks %.2f at this stop, more than your %.2f%% risk budget (%.2f)' % (lot, lot * dist, risk_pct, capital * risk_pct / 100.0))
+        return {'error': 'Position size is 0: %s. You would need about %.0f of capital for margin or %.0f at a %.2f%% risk budget to trade one lot. Lower the lot size, widen the risk %%, or use a tighter stop.' % (why, need_cap_margin, need_cap_risk, risk_pct),
+                'entry': entry, 'sl': sl, 'side': side}
+    notional = qty * entry; margin = qty * c['mpu']; max_loss = qty * dist
+    cost = notional * cost_bps / 1e4
+    rw1, rw2 = qty * abs(tp1 - entry), qty * abs(tp2 - entry)
+    blended = 0.5 * rw1 + 0.5 * rw2
+    rr1, rr2 = abs(tp1 - entry) / dist, abs(tp2 - entry) / dist
+    wipe_move = capital / qty
+    if risk_pct > 2: warns.append('Risk of %.1f%% per trade is aggressive - most professionals stay at 0.25-1%%.' % risk_pct)
+    if margin / capital > 0.5: warns.append('Margin uses %.0f%% of your capital - a second position or a gap against you could trigger a margin call.' % (margin / capital * 100))
+    if c['binding'] == 'margin': warns.append('Margin, not risk, is the binding limit: the size is smaller than your %.2f%% risk budget allows.' % risk_pct)
+    if lot > 1 and (c['qRisk'] / lot) - c['lots'] > 0.5: warns.append('Rounding down to whole lots leaves a lot of risk budget unused (actual risk %.2f%% of capital).' % (max_loss / capital * 100))
+    if cost > 0.2 * max_loss: warns.append('Estimated costs (%.1f bps round trip = %.2f) are %.0f%% of the money at risk - the stop is too tight for this size.' % (cost_bps, cost, cost / max_loss * 100))
+    tiers = []
+    for rp in (0.5, 1.0, 2.0):
+        t = _ps_calc(entry, sl, capital, rp, margin_pct, lot)
+        tiers.append({'riskPct': rp, 'qty': t['qty'], 'lots': t['lots'], 'margin': round(t['qty'] * t['mpu'], 2), 'maxLoss': round(t['qty'] * dist, 2), 'binding': t['binding']})
+    r2 = lambda v: round(v, 2)
+    C = []
+    C.append({'title': 'Position size', 'text': '%s %g units (%d lot%s of %g) of %s at %.2f with a stop at %.2f. Notional value %.2f, margin required %.2f (%.1f%% of capital at %.2f%% margin), effective leverage %.1fx.' % (
+        'BUY' if sg > 0 else 'SELL', qty, c['lots'], '' if c['lots'] == 1 else 's', lot, tv, entry, sl, notional, margin, margin / capital * 100, margin_pct, notional / capital)})
+    C.append({'title': 'Why this size', 'text': 'Risk budget: %.2f%% of %.2f = %.2f. Stop distance %.2f per unit, so risk allows %.1f units. Margin cap: %d%% of capital = %.2f at %.2f per unit allows %.1f units. The smaller of the two (%s) is used, rounded down to whole lots -> %g units, so the real maximum loss is %.2f (%.2f%% of capital).' % (
+        risk_pct, capital, capital * risk_pct / 100, dist, c['qRisk'], _PS_MAX_UTIL * 100, capital * _PS_MAX_UTIL, c['mpu'], c['qMargin'], 'risk' if c['binding'] == 'risk' else 'margin', qty, max_loss, max_loss / capital * 100)})
+    C.append({'title': 'Reward & exits', 'text': 'TP1 %.2f (%.1fR) = +%.2f, TP2 %.2f (%.1fR) = +%.2f. Selling half at each gives about +%.2f (%.2f%% of capital) before costs of ~%.2f. Move the stop to breakeven after TP1 so the remaining half is a free option.' % (
+        tp1, rr1, rw1, tp2, rr2, rw2, blended, blended / capital * 100, cost)})
+    C.append({'title': 'Capital safety', 'text': 'Free capital after margin: %.2f. A move of %.2f%% against you (%.1fx the stop distance) would lose the entire capital - the stop must be honoured. Suggested daily loss limit: stop trading after losing %.2f (3 stops at this size, %.1f%% of capital).' % (
+        capital - margin, wipe_move / entry * 100, wipe_move / dist, 3 * max_loss, 3 * max_loss / capital * 100)})
+    C.append({'title': 'Assumptions', 'text': 'Margin %.2f%% (%s) - check your broker\'s live margin calculator because it changes with volatility and product type. Margin is capped at %d%% of capital to leave a buffer. Lot size %g (%s). Costs assumed %.1f bps round trip. Entry/SL/TP from: %s. Educational calculator, not financial advice.' % (
+        margin_pct, mlabel, _PS_MAX_UTIL * 100, lot, 'set by you' if lot != 1 else 'default 1 = equities / FX units; set the contract lot for futures', cost_bps, srcname)})
+    return {'side': side, 'entry': r2(entry), 'sl': r2(sl), 'tp1': r2(tp1), 'tp2': r2(tp2), 'qty': qty, 'lots': c['lots'], 'lot': lot, 'notional': r2(notional), 'margin': r2(margin), 'marginPctCapital': r2(margin / capital * 100),
+            'marginPct': margin_pct, 'marginSrc': mlabel, 'leverage': r2(notional / capital), 'maxLoss': r2(max_loss), 'riskPctActual': r2(max_loss / capital * 100), 'riskPct': risk_pct, 'capital': capital,
+            'binding': c['binding'], 'qRisk': r2(c['qRisk']), 'qMargin': r2(c['qMargin']), 'reward1': r2(rw1), 'reward2': r2(rw2), 'blended': r2(blended), 'rr1': r2(rr1), 'rr2': r2(rr2), 'cost': r2(cost),
+            'free': r2(capital - margin), 'wipeMovePct': r2(wipe_move / entry * 100), 'tiers': tiers, 'warnings': warns, 'source': srcname, 'comments': C}
+
+@app.route('/api/dashboard/possize', methods=['GET'])
+@login_required
+def dashboard_possize():
+    import re as _re
+    tv = (request.args.get('tv') or '').strip().upper()
+    if not _re.fullmatch(_DASH_TV_SYM_RE, tv):
+        return jsonify({'success': False, 'error': 'Run Analyse first'}), 400
+    def fl(k, lo_, hi_, default=None):
+        try:
+            v = float(request.args.get(k) or '')
+        except Exception:
+            return default
+        return v if lo_ <= v <= hi_ else None
+    capital = fl('capital', 1, 1e12)
+    if capital is None:
+        return jsonify({'success': False, 'error': 'Enter your trading capital (a positive number).'}), 400
+    risk = fl('risk', 0.05, 10, 1.0)
+    if risk is None:
+        return jsonify({'success': False, 'error': 'Risk per trade must be between 0.05% and 10%.'}), 400
+    margin = fl('margin', 0.5, 100, None)
+    if request.args.get('margin') and margin is None:
+        return jsonify({'success': False, 'error': 'Margin requirement must be between 0.5% and 100%.'}), 400
+    lot = fl('lot', 0.000001, 1e9, 1.0)
+    if lot is None:
+        return jsonify({'success': False, 'error': 'Lot size must be a positive number.'}), 400
+    src = request.args.get('src') or 'plan'
+    if src not in ('plan', 'scalp', 'hft'):
+        src = 'plan'
+    entry, sl = fl('entry', 1e-9, 1e12, None), fl('sl', 1e-9, 1e12, None)
+    try:
+        r = _dash_possize(tv, capital, risk, margin, lot, src, entry, sl)
+    except Exception as e:
+        return jsonify({'success': False, 'error': 'Position sizing failed: ' + str(e)[:200]}), 500
+    if r.get('error'):
+        return jsonify({'success': False, 'error': r['error']}), 422
     r.update({'success': True, 'tvSymbol': tv})
     return jsonify(r)
 
@@ -26081,6 +26690,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <button class="mv-analyse-btn" id="mvGpBtn" type="button">Gap &amp; overnight</button>
             <span style="display:inline-flex;gap:4px;align-items:center"><button class="mv-analyse-btn" id="mvGsBtn" type="button">Gamma scalping</button>
               <input id="mvGsIv" type="number" min="3" max="300" step="0.1" placeholder="IV % (optional)" title="Implied volatility of the ATM straddle. Leave empty to use the live option chain (indices, when reachable) or a modelled value." style="width:118px;padding:6px 8px;border:1px solid #e6e1d6;border-radius:8px;font-size:12px"></span>
+            <button class="mv-analyse-btn" id="mvScBtn" type="button">Scalping</button>
+            <button class="mv-analyse-btn" id="mvHfBtn" type="button">High frequency analysis</button>
+            <span style="display:inline-flex;gap:4px;align-items:center;flex-wrap:wrap"><button class="mv-analyse-btn" id="mvPsBtn" type="button">Position size</button>
+              <input id="mvPsCap" type="number" min="1" step="any" placeholder="Capital" title="Trading capital available for this trade" style="width:96px;padding:6px 8px;border:1px solid #e6e1d6;border-radius:8px;font-size:12px">
+              <input id="mvPsRisk" type="number" min="0.05" max="10" step="0.05" value="1" title="Risk per trade, % of capital" style="width:64px;padding:6px 8px;border:1px solid #e6e1d6;border-radius:8px;font-size:12px"><span style="font-size:11px;color:#8a8474">% risk</span>
+              <input id="mvPsMargin" type="number" min="0.5" max="100" step="0.1" placeholder="Margin %" title="Margin required as % of position value (leave empty for a typical value for this exchange)" style="width:84px;padding:6px 8px;border:1px solid #e6e1d6;border-radius:8px;font-size:12px">
+              <input id="mvPsLot" type="number" min="0" step="any" value="1" title="Lot size / contract multiplier (1 for shares and FX units; e.g. 75 for a NIFTY lot)" style="width:64px;padding:6px 8px;border:1px solid #e6e1d6;border-radius:8px;font-size:12px"><span style="font-size:11px;color:#8a8474">lot</span>
+              <select id="mvPsSrc" title="Where entry / stop loss come from" style="padding:6px 8px;border:1px solid #e6e1d6;border-radius:8px;font-size:12px"><option value="plan">Trade plan</option><option value="scalp">Scalping plan</option><option value="hft">HFT plan</option></select></span>
             <button class="mv-analyse-btn" id="mvPdfBtn" type="button" style="background:#1d1b16;color:#fff">Download PDF</button>
           </div>
           <div id="mvQuantOut" style="margin-top:12px"></div>
@@ -26099,6 +26716,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <div id="mvPaOut" style="margin-top:12px"></div>
           <div id="mvGpOut" style="margin-top:12px"></div>
           <div id="mvGsOut" style="margin-top:12px"></div>
+          <div id="mvScOut" style="margin-top:12px"></div>
+          <div id="mvHfOut" style="margin-top:12px"></div>
+          <div id="mvPsOut" style="margin-top:12px"></div>
           <div id="mvPdfMsg" style="margin-top:8px;font-size:12px;color:#8a8474"></div>
         </div>
       </div>
@@ -26343,7 +26963,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       body.innerHTML = '<div class="mv-unavail">Analysing…</div>';
       if (free) {
         curTv = null; curPlan = null;
-        ['mvSymbolActions', 'mvQuantOut', 'mvPredOut', 'mvOverallOut', 'mvAlgoOut', 'mvSentOut', 'mvFlowOut', 'mvPlanOut', 'mvBtOut', 'mvSrOut', 'mvRsOut', 'mvMcOut', 'mvVfOut', 'mvSeOut', 'mvPaOut', 'mvGpOut', 'mvGsOut', 'mvPdfMsg'].forEach(function(id) { var e = document.getElementById(id); if (e) { e.style.display = id === 'mvSymbolActions' ? 'none' : ''; if (id !== 'mvSymbolActions') e.innerHTML = ''; } });
+        ['mvSymbolActions', 'mvQuantOut', 'mvPredOut', 'mvOverallOut', 'mvAlgoOut', 'mvSentOut', 'mvFlowOut', 'mvPlanOut', 'mvBtOut', 'mvSrOut', 'mvRsOut', 'mvMcOut', 'mvVfOut', 'mvSeOut', 'mvPaOut', 'mvGpOut', 'mvGsOut', 'mvScOut', 'mvHfOut', 'mvPsOut', 'mvPdfMsg'].forEach(function(id) { var e = document.getElementById(id); if (e) { e.style.display = id === 'mvSymbolActions' ? 'none' : ''; if (id !== 'mvSymbolActions') e.innerHTML = ''; } });
       }
       resultCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       if (btn) btn.disabled = true;
@@ -26800,18 +27420,93 @@ HTML_PAGE = r"""<!DOCTYPE html>
         d.ladder.map(function(r) { return '<tr><td>' + (r.k > 0 ? '+' : '') + r.k + 'σ (' + (r.movePct >= 0 ? '+' : '') + n2(r.movePct, 2) + '%)</td><td><b>' + n2(r.spot) + '</b></td><td>' + (r.delta >= 0 ? '+' : '') + n2(r.delta, 2) + '</td><td>' + (r.hedgePos >= 0 ? 'long ' : 'short ') + n2(Math.abs(r.hedgePos), 2) + '</td><td class="' + (r.action.indexOf('BUY') === 0 ? 'mv-bias-bull' : (r.action.indexOf('SELL') === 0 ? 'mv-bias-bear' : '')) + '">' + esc(r.action) + '</td></tr>'; }).join('') + '</tbody></table></div>';
       return h + '<div style="margin-top:10px">' + commentsHtml(d.comments) + '</div>';
     }
+    function psQuery() {
+      var g = function(id) { var e = document.getElementById(id); return e ? e.value : ''; };
+      try { localStorage.setItem('mvPsCap', g('mvPsCap')); } catch (e) {}
+      return '&capital=' + encodeURIComponent(g('mvPsCap')) + '&risk=' + encodeURIComponent(g('mvPsRisk') || '1') + '&margin=' + encodeURIComponent(g('mvPsMargin')) +
+        '&lot=' + encodeURIComponent(g('mvPsLot') || '1') + '&src=' + encodeURIComponent(g('mvPsSrc') || 'plan');
+    }
+    try { var _pc = localStorage.getItem('mvPsCap'); if (_pc && document.getElementById('mvPsCap')) document.getElementById('mvPsCap').value = _pc; } catch (e) {}
+    function sbox(lbl, val, cls) { return '<div class="mv-sum-box' + (cls ? ' ' + cls : '') + '"><div class="mv-lbl">' + lbl + '</div><b>' + val + '</b></div>'; }
+    function planCards(plans) {
+      return (plans || []).map(function(p) {
+        var pc = p.side === 'LONG' ? '#1a7f4b' : '#c0392b';
+        return '<div style="font-size:13px;margin:10px 0 2px"><b style="color:' + pc + '">' + esc(p.side) + '</b> — ' + esc(p.label) +
+          (p.active ? ' <b style="color:' + pc + '">· ACTIVE NOW</b>' : ' <span style="color:#8a8474">· conditional</span>') + ' · ' + esc(p.entryType) + '</div>' +
+          '<div class="mv-sum-row" style="margin:4px 0;grid-template-columns:repeat(auto-fit,minmax(105px,1fr))">' +
+          sbox('ENTRY', n2(p.entry)) + sbox('STOP LOSS', n2(p.sl) + ' <span style="font-size:10px;color:#8a8474">' + n2(p.riskBps, 1) + ' bps</span>', 'short') +
+          sbox('TP1 (' + n2(p.rr1, 1) + 'R)', n2(p.tp1), 'buy') + sbox('TP2 (' + n2(p.rr2, 1) + 'R)', n2(p.tp2), 'buy') + sbox('RISK / UNIT', n2(p.risk)) + '</div>' +
+          '<div style="font-size:11.5px;color:#5b5648;margin-bottom:6px">' + esc(p.trigger) + '</div>';
+      }).join('');
+    }
+    function renderSc(d) {
+      var p0 = d.plans[0], col = d.active ? (p0.side === 'LONG' ? '#1a7f4b' : '#c0392b') : '#8a8474';
+      var h = '<div class="mv-lbl" style="margin-bottom:6px">SCALPING (5m) — ' + esc(d.tvSymbol) + '</div>' +
+        '<div style="font-size:19px;font-weight:700;color:' + col + '">' + esc(d.decision) + '</div>' +
+        '<div class="mv-sum-row" style="margin:8px 0;grid-template-columns:repeat(auto-fit,minmax(100px,1fr))">' +
+        sbox('LAST', n2(d.last)) + sbox('BIAS', esc(d.bias), d.bias === 'BULLISH' ? 'buy' : (d.bias === 'BEARISH' ? 'short' : '')) + sbox('ATR (5m)', n2(d.atr) + ' <span style="font-size:10px;color:#8a8474">' + n2(d.atrBps, 1) + ' bps</span>') +
+        sbox('RSI(7)', d.rsi != null ? d.rsi : '—') + sbox('VWAP', n2(d.vwap)) + sbox('EMA 9 / 21', n2(d.ema9) + ' / ' + n2(d.ema21)) + sbox('REL VOLUME', d.rv != null ? n2(d.rv, 1) + '×' : '—') +
+        sbox('COST / 1R', Math.round(d.costR * 100) + '%', d.costR >= 0.3 ? 'short' : '') + '</div>' +
+        '<div style="font-size:12px;margin:2px 0 4px">' + d.confirmations.map(function(c) { return '<span style="margin-right:12px;color:' + (c.ok ? '#1a7f4b' : '#a39e8e') + '">' + (c.ok ? '✓ ' : '✗ ') + esc(c.name) + '</span>'; }).join('') + '</div>' +
+        '<div class="mv-lbl" style="margin:10px 0 2px">ENTRY / SL / TP (TP1 = 1R sell half + stop to breakeven, TP2 = 2R, time stop 12 bars)</div>' + planCards(d.plans);
+      var bt = d.backtest;
+      if (bt && bt.all) {
+        h += '<div class="mv-lbl" style="margin:12px 0 3px">BACKTEST OF THESE RULES (~' + bt.days + ' sessions, costs deducted)</div><div class="mv-tf-table-wrap"><table class="mv-tf-table"><thead><tr><th>Setup</th><th>Trades</th><th>Win %</th><th>Avg R (gross)</th><th>Avg R (net)</th><th>Profit factor</th><th>Worst streak</th></tr></thead><tbody>' +
+          Object.keys(bt.bySetup).concat(['All']).map(function(k) {
+            var s = k === 'All' ? bt.all : bt.bySetup[k];
+            return '<tr' + (k === 'All' ? ' style="font-weight:700"' : '') + '><td>' + esc(k) + '</td><td>' + s.n + '</td><td>' + s.winPct + '</td><td>' + (s.avgR >= 0 ? '+' : '') + s.avgR + '</td><td class="' + (s.avgRNet > 0 ? 'mv-bias-bull' : 'mv-bias-bear') + '">' + (s.avgRNet >= 0 ? '+' : '') + s.avgRNet + '</td><td>' + (s.pf != null ? s.pf : '—') + '</td><td>' + s.maxLossStreak + '</td></tr>';
+          }).join('') + '</tbody></table></div>';
+      }
+      return h + '<div style="margin-top:10px">' + commentsHtml(d.comments) + '</div>';
+    }
+    function renderHf(d) {
+      var s = d.stats, col = d.edge ? '#1a7f4b' : '#c0392b';
+      var h = '<div class="mv-lbl" style="margin-bottom:6px">HIGH-FREQUENCY / MICRO-STRUCTURE (1m) — ' + esc(d.tvSymbol) + '</div>' +
+        '<div style="font-size:18px;font-weight:700;color:' + col + '">' + esc(d.decision) + '</div>' +
+        '<div class="mv-sum-row" style="margin:8px 0;grid-template-columns:repeat(auto-fit,minmax(100px,1fr))">' +
+        sbox('LAST', n2(d.last)) + sbox('SPREAD (est.)', n2(s.spreadBps, 1) + ' bps') + sbox('ROUND-TRIP COST', n2(s.rtCostBps, 1) + ' bps', 'short') + sbox('1m σ', n2(s.sd1Bps, 1) + ' bps') +
+        sbox('ATR (1m)', n2(s.atr1, 3) + ' <span style="font-size:10px;color:#8a8474">' + n2(s.atr1Bps, 1) + ' bps</span>') + sbox('VARIANCE RATIO(5)', s.vr5 != null ? n2(s.vr5, 2) : '—') +
+        sbox('IMBALANCE z', (d.z >= 0 ? '+' : '') + n2(d.z, 2) + ' <span style="font-size:10px;color:#8a8474">thr ±' + d.thr + '</span>') + sbox('HOLD', d.hold + ' min') + '</div>' +
+        '<div class="mv-lbl" style="margin:10px 0 2px">ENTRY / SL / TP (' + (d.edge ? 'edge found' : 'no proven edge — use only if you choose to trade anyway') + ')</div>' + planCards(d.plans);
+      h += '<div class="mv-lbl" style="margin:12px 0 3px">SIGNAL DECAY — correlation of imbalance with the next N-minute return' + (d.halfLife ? ' (edge half-life ≈ ' + d.halfLife + ' min)' : '') + '</div><div class="mv-tf-table-wrap"><table class="mv-tf-table"><thead><tr><th>Horizon</th>' +
+        d.decay.map(function(x) { return '<th>' + x.h + ' min</th>'; }).join('') + '</tr></thead><tbody><tr><td>Correlation</td>' + d.decay.map(function(x) { return '<td>' + (x.corr != null ? (x.corr >= 0 ? '+' : '') + x.corr : '—') + '</td>'; }).join('') + '</tr></tbody></table></div>';
+      if (d.train || d.oos) {
+        var row = function(lbl, x) { return x ? '<tr><td>' + lbl + '</td><td>' + x.n + '</td><td>' + x.hitPct + '</td><td>' + n2(x.grossBps) + '</td><td class="' + (x.netBps > 0 ? 'mv-bias-bull' : 'mv-bias-bear') + '">' + (x.netBps >= 0 ? '+' : '') + n2(x.netBps) + '</td><td>' + (x.t != null ? x.t : '—') + '</td></tr>' : ''; };
+        h += '<div class="mv-lbl" style="margin:12px 0 3px">WALK-FORWARD EDGE TEST — ' + esc(d.mode) + ', hold ' + d.hold + ' min, |z| ≥ ' + d.thr + '</div><div class="mv-tf-table-wrap"><table class="mv-tf-table"><thead><tr><th>Sample</th><th>Trades</th><th>Net win %</th><th>Gross bps</th><th>Net bps</th><th>t-stat</th></tr></thead><tbody>' +
+          row('Train (first 60%)', d.train) + row('Out-of-sample (last 40%)', d.oos) + '</tbody></table></div>';
+      }
+      h += '<div class="mv-lbl" style="margin:12px 0 3px">STRATEGY SUITABILITY</div><div class="mv-tf-table-wrap"><table class="mv-tf-table"><thead><tr><th>Strategy</th><th>Viable?</th><th>Evidence</th></tr></thead><tbody>' +
+        d.strategies.map(function(x) { return '<tr><td>' + esc(x.name) + '</td><td class="' + (x.ok ? 'mv-bias-bull' : 'mv-bias-bear') + '">' + (x.ok ? 'Possible' : 'No') + '</td><td style="text-align:left">' + esc(x.note) + '</td></tr>'; }).join('') + '</tbody></table></div>';
+      return h + '<div style="margin-top:10px">' + commentsHtml(d.comments) + '</div>';
+    }
+    function renderPs(d) {
+      var bull = d.side === 'LONG', col = bull ? '#1a7f4b' : '#c0392b';
+      var h = '<div class="mv-lbl" style="margin-bottom:6px">POSITION SIZE — ' + esc(d.tvSymbol) + ' <span style="color:#8a8474;font-weight:400">(entry / SL from: ' + esc(d.source) + ')</span></div>' +
+        '<div style="font-size:22px;font-weight:700;color:' + col + '">' + (bull ? 'BUY ' : 'SELL ') + d.qty + ' <span style="font-size:12px;font-weight:400;color:#5b5648">units · ' + d.lots + ' lot' + (d.lots === 1 ? '' : 's') + ' of ' + d.lot + ' · limited by ' + esc(d.binding) + '</span></div>' +
+        '<div class="mv-sum-row" style="margin:8px 0;grid-template-columns:repeat(auto-fit,minmax(110px,1fr))">' +
+        sbox('ENTRY', n2(d.entry)) + sbox('STOP LOSS', n2(d.sl), 'short') + sbox('TP1 (' + n2(d.rr1, 1) + 'R)', n2(d.tp1), 'buy') + sbox('TP2 (' + n2(d.rr2, 1) + 'R)', n2(d.tp2), 'buy') +
+        sbox('POSITION VALUE', n2(d.notional)) + sbox('MARGIN NEEDED', n2(d.margin) + ' <span style="font-size:10px;color:#8a8474">' + n2(d.marginPctCapital, 1) + '% of capital</span>') +
+        sbox('MAX LOSS (at SL)', n2(d.maxLoss) + ' <span style="font-size:10px;color:#8a8474">' + n2(d.riskPctActual, 2) + '%</span>', 'short') + sbox('LEVERAGE', n2(d.leverage, 1) + '×') +
+        sbox('REWARD TP1 / TP2', n2(d.reward1) + ' / ' + n2(d.reward2), 'buy') + sbox('FREE CAPITAL', n2(d.free)) + '</div>';
+      (d.warnings || []).forEach(function(w) { h += '<div style="font-size:12.5px;color:#b8651b;margin:2px 0">⚠ ' + esc(w) + '</div>'; });
+      h += '<div class="mv-lbl" style="margin:12px 0 3px">SIZE AT DIFFERENT RISK LEVELS (margin ' + n2(d.marginPct, 1) + '%, ' + esc(d.marginSrc) + ')</div><div class="mv-tf-table-wrap"><table class="mv-tf-table"><thead><tr><th>Risk / trade</th><th>Quantity</th><th>Lots</th><th>Margin</th><th>Max loss</th><th>Limited by</th></tr></thead><tbody>' +
+        d.tiers.map(function(t) { return '<tr' + (t.riskPct === d.riskPct ? ' style="font-weight:700"' : '') + '><td>' + t.riskPct + '%</td><td>' + t.qty + '</td><td>' + t.lots + '</td><td>' + n2(t.margin) + '</td><td>' + n2(t.maxLoss) + '</td><td>' + esc(t.binding) + '</td></tr>'; }).join('') + '</tbody></table></div>';
+      return h + '<div style="margin-top:10px">' + commentsHtml(d.comments) + '</div>';
+    }
     function runExtra(kind, btn) {
-      var out = document.getElementById({ quant: 'mvQuantOut', pred: 'mvPredOut', overall: 'mvOverallOut', algo: 'mvAlgoOut', sent: 'mvSentOut', flow: 'mvFlowOut', plan: 'mvPlanOut', bt: 'mvBtOut', sr: 'mvSrOut', rs: 'mvRsOut', mc: 'mvMcOut', vf: 'mvVfOut', se: 'mvSeOut', pa: 'mvPaOut', gp: 'mvGpOut', gs: 'mvGsOut' }[kind]);
+      var out = document.getElementById({ quant: 'mvQuantOut', pred: 'mvPredOut', overall: 'mvOverallOut', algo: 'mvAlgoOut', sent: 'mvSentOut', flow: 'mvFlowOut', plan: 'mvPlanOut', bt: 'mvBtOut', sr: 'mvSrOut', rs: 'mvRsOut', mc: 'mvMcOut', vf: 'mvVfOut', se: 'mvSeOut', pa: 'mvPaOut', gp: 'mvGpOut', gs: 'mvGsOut', sc: 'mvScOut', hf: 'mvHfOut', ps: 'mvPsOut' }[kind]);
       if (!curTv) { out.innerHTML = '<div class="mv-unavail">Run Analyse first.</div>'; return; }
-      out.innerHTML = '<div class="mv-unavail">' + ({ quant: 'Running quant analysis…', pred: 'Building predictions…', overall: 'Combining all analyses…', algo: 'Identifying the active algorithm…', sent: 'Reading sentiment (ratings, news, volatility)…', flow: 'Analysing order flow…', plan: 'Building the trade plan from every analysis…', bt: 'Replaying the plan over historical candles…', sr: 'Mapping support and resistance…', rs: 'Comparing with benchmarks…', mc: 'Simulating 3,000 price paths…', vf: 'Fitting the volatility model…', se: 'Computing seasonality…', pa: 'Scanning candlestick and chart patterns…', gp: 'Analysing gaps…', gs: 'Simulating delta-hedged straddles…' }[kind]) + ' (fetches 5 timeframes, can take ~20s)</div>';
+      out.innerHTML = '<div class="mv-unavail">' + ({ quant: 'Running quant analysis…', pred: 'Building predictions…', overall: 'Combining all analyses…', algo: 'Identifying the active algorithm…', sent: 'Reading sentiment (ratings, news, volatility)…', flow: 'Analysing order flow…', plan: 'Building the trade plan from every analysis…', bt: 'Replaying the plan over historical candles…', sr: 'Mapping support and resistance…', rs: 'Comparing with benchmarks…', mc: 'Simulating 3,000 price paths…', vf: 'Fitting the volatility model…', se: 'Computing seasonality…', pa: 'Scanning candlestick and chart patterns…', gp: 'Analysing gaps…', gs: 'Simulating delta-hedged straddles…', sc: 'Scanning 5m scalp setups and backtesting them…', hf: 'Measuring micro-structure on 1-minute bars…', ps: 'Sizing the position…' }[kind]) + ' (fetches 5 timeframes, can take ~20s)</div>';
+      if (kind === 'ps' && !(parseFloat(document.getElementById('mvPsCap').value) > 0)) { out.innerHTML = '<div class="mv-unavail">Enter your trading capital first.</div>'; return; }
       btn.disabled = true;
-      fetch('/api/dashboard/' + ({ quant: 'quant', pred: 'predict', overall: 'overall', algo: 'algo', sent: 'sentiment', flow: 'orderflow', plan: 'tradeplan', bt: 'backtest', sr: 'srmap', rs: 'relstrength', mc: 'mcone', vf: 'volforecast', se: 'seasonality', pa: 'patterns', gp: 'gaps', gs: 'gammascalp' }[kind]) + '?tv=' + encodeURIComponent(curTv) +
+      fetch('/api/dashboard/' + ({ quant: 'quant', pred: 'predict', overall: 'overall', algo: 'algo', sent: 'sentiment', flow: 'orderflow', plan: 'tradeplan', bt: 'backtest', sr: 'srmap', rs: 'relstrength', mc: 'mcone', vf: 'volforecast', se: 'seasonality', pa: 'patterns', gp: 'gaps', gs: 'gammascalp', sc: 'scalping', hf: 'hft', ps: 'possize' }[kind]) + '?tv=' + encodeURIComponent(curTv) +
+        (kind === 'ps' ? psQuery() : '') +
         ((kind === 'gs' && document.getElementById('mvGsIv') && document.getElementById('mvGsIv').value) ? '&iv=' + encodeURIComponent(document.getElementById('mvGsIv').value) : '') +
         ((kind === 'mc' && curPlan && curPlan.side) ? '&side=' + curPlan.side + '&entry=' + curPlan.entry + '&sl=' + curPlan.sl + '&tp1=' + curPlan.tp1 + '&tp2=' + curPlan.tp2 : ''))
         .then(function(r) { return r.json(); }).then(function(d) {
           btn.disabled = false;
           if (!d || !d.success) { out.innerHTML = '<div class="mv-unavail">' + esc((d && d.error) || 'Failed') + '</div>'; return; }
-          out.innerHTML = ({ quant: renderQuant, pred: renderPred, algo: renderAlgo, sent: renderSent, flow: renderFlow, plan: renderPlan, bt: renderBt, sr: renderSr, rs: renderRs, mc: renderMc, vf: renderVf, se: renderSe, pa: renderPa, gp: renderGp, gs: renderGs, overall: renderOverall }[kind])(d);
+          out.innerHTML = ({ quant: renderQuant, pred: renderPred, algo: renderAlgo, sent: renderSent, flow: renderFlow, plan: renderPlan, bt: renderBt, sr: renderSr, rs: renderRs, mc: renderMc, vf: renderVf, se: renderSe, pa: renderPa, gp: renderGp, gs: renderGs, sc: renderSc, hf: renderHf, ps: renderPs, overall: renderOverall }[kind])(d);
         }).catch(function() { btn.disabled = false; out.innerHTML = '<div class="mv-unavail">Network error.</div>'; });
     }
     var qBtn = document.getElementById('mvQuantBtn'), pBtn = document.getElementById('mvPredBtn');
@@ -26826,7 +27521,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     if (fBtn) fBtn.addEventListener('click', function() { runExtra('flow', fBtn); });
     var plBtn = document.getElementById('mvPlanBtn'), pdfBtn = document.getElementById('mvPdfBtn');
     if (plBtn) plBtn.addEventListener('click', function() { runExtra('plan', plBtn); });
-    [['mvBtBtn', 'bt'], ['mvSrBtn', 'sr'], ['mvRsBtn', 'rs'], ['mvMcBtn', 'mc'], ['mvVfBtn', 'vf'], ['mvSeBtn', 'se'], ['mvPaBtn', 'pa'], ['mvGpBtn', 'gp'], ['mvGsBtn', 'gs']].forEach(function(x) {
+    [['mvBtBtn', 'bt'], ['mvSrBtn', 'sr'], ['mvRsBtn', 'rs'], ['mvMcBtn', 'mc'], ['mvVfBtn', 'vf'], ['mvSeBtn', 'se'], ['mvPaBtn', 'pa'], ['mvGpBtn', 'gp'], ['mvGsBtn', 'gs'], ['mvScBtn', 'sc'], ['mvHfBtn', 'hf'], ['mvPsBtn', 'ps']].forEach(function(x) {
       var b = document.getElementById(x[0]);
       if (b) b.addEventListener('click', function() { runExtra(x[1], b); });
     });
