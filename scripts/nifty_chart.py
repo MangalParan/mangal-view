@@ -6583,7 +6583,7 @@ def _dash_report_pdf(tv):
         f_mc = ex.submit(_dash_mcone, tv); f_vf = ex.submit(_dash_volforecast, tv); f_se = ex.submit(_dash_seasonality, tv)
         f_pa = ex.submit(_dash_patterns, tv); f_gp = ex.submit(_dash_gaps, tv)
         f_gs = ex.submit(_dash_gammascalp, tv)
-        f_sc = ex.submit(_dash_scalping, tv); f_hf = ex.submit(_dash_hft, tv); f_oc = ex.submit(_dash_optionchain, tv)
+        f_sc = ex.submit(_dash_scalping, tv); f_hf = ex.submit(_dash_hft, tv); f_oc = ex.submit(_dash_optionchain, tv); f_mp = ex.submit(_dash_manip, tv); f_ar = ex.submit(_dash_arb, tv)
         mcr = f_mc.result(); vfr = f_vf.result(); ser = f_se.result(); par = f_pa.result(); gpr = f_gp.result()
         try: gsr = f_gs.result()
         except Exception: gsr = None
@@ -6594,6 +6594,10 @@ def _dash_report_pdf(tv):
         try: ocr = f_oc.result()
         except Exception: ocr = None
         if ocr and ocr.get('error'): ocr = None
+        try: mpr = f_mp.result()
+        except Exception: mpr = None
+        try: arr = f_ar.result()
+        except Exception: arr = None
     if not any(out.values()):
         return None
     tp = _dash_tradeplan(tv, overall=ov, algo=al, sent=se, flow=fl)
@@ -6892,6 +6896,23 @@ def _dash_report_pdf(tv):
         for s_ in ocr['structures']:
             pdf.para('%s: entry credit %s, SL (buy back) %s, TP1 %s, TP2 %s' % (s_['legs'], _pf(s_['entry']), _pf(s_['sl']), _pf(s_['tp1']), _pf(s_['tp2'])), 8.6, label=s_['name'])
         for c in ocr['comments']:
+            pdf.para(c['text'], 8.4, label=c['title'])
+
+    # 21) manipulation footprint
+    if mpr:
+        pdf.heading('21. Manipulation-footprint detector')
+        pdf.para('%s footprint - %d%% of measurable evidence (%d/%d pts). A statistical pattern, not proof of intent.' % (mpr['label'], mpr['pct'], mpr['score'], mpr['maxScore']), 9.5, colr('BEAR' if mpr['label'] == 'HIGH' else 'X'), bold=True)
+        plan_rows(mpr['plans'])
+        pdf.mono('%-34s %8s  %s' % ('Evidence', 'Points', 'Why'), ['%-34s %4.1f/%-3d  %s' % (c['name'][:34], c['pts'], c['max'], c['why'][:80]) for c in mpr['components']], 6.6)
+        for c in mpr['comments']:
+            pdf.para(c['text'], 8.4, label=c['title'])
+
+    # 22) arbitrage & market making
+    if arr:
+        pdf.heading('22. Arbitrage & market-making analysis')
+        pdf.mono('%-26s %-52s %8s' % ('Module', 'Reading', 'Edge bps'), ['%-26s %-52s %+8.1f' % (s_['module'][:26], s_['signal'][:52], s_['edgeBps']) for s_ in arr['summary']], 7)
+        plan_rows(arr['plans'])
+        for c in arr['comments']:
             pdf.para(c['text'], 8.4, label=c['title'])
 
     pdf.space(8)
@@ -9366,6 +9387,506 @@ def dashboard_optionchain():
         return jsonify({'success': False, 'error': 'Option chain analysis failed: ' + str(e)[:200]}), 500
     if r.get('error'):
         return jsonify({'success': False, 'error': r['error']}), 502
+    r.update({'success': True, 'tvSymbol': tv})
+    return jsonify(r)
+
+# --- Symbol tab: Manipulation-footprint detector and Arbitrage / market-making analysis. ---
+_IDX_WEIGHTS = {
+    'NSE:NIFTY': [('HDFCBANK', 13.0), ('ICICIBANK', 9.0), ('RELIANCE', 8.0), ('INFY', 5.0), ('BHARTIARTL', 5.0), ('LT', 4.0), ('ITC', 3.7), ('TCS', 3.5), ('AXISBANK', 3.0), ('SBIN', 3.0)],
+    'NSE:BANKNIFTY': [('HDFCBANK', 28.0), ('ICICIBANK', 24.0), ('SBIN', 9.0), ('AXISBANK', 9.0), ('KOTAKBANK', 8.0), ('INDUSINDBK', 3.0), ('BANKBARODA', 3.0), ('PNB', 2.0), ('FEDERALBNK', 2.0), ('AUBANK', 2.0)],
+}   # approximate heavyweight weights (%), used only to build a proxy basket
+
+def _ist_date(ts):
+    return int((ts + 19800) // 86400)
+
+def _fut_sym(tv):
+    ex, s = tv.split(':', 1)
+    if ex == 'NSE' and not s.endswith('1!'):
+        return ex + ':' + s + '1!'
+    return None
+
+def _cvol(c, vm=None):
+    v = float(c.get('volume') or 0)
+    if v <= 0 and vm:
+        v = float(vm.get(c['time'], 0) or 0)
+    return v
+
+_IDX_BASKET_CACHE = {}
+
+def _idx_basket(tv):
+    comp = _IDX_WEIGHTS.get(tv)
+    if not comp:
+        return None
+    ent = _IDX_BASKET_CACHE.get(tv)
+    if ent and _zd_time.time() - ent[0] < 60:
+        return ent[1]
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+    idx = _dash_candles(tv, '15m')
+    if not idx or len(idx) < 40:
+        return None
+    with _TPE(max_workers=5) as ex:
+        futs = {s: ex.submit(_dash_candles, 'NSE:' + s, '15m') for s, _ in comp}
+        data = {s: f.result() for s, f in futs.items()}
+    def rets(cd):
+        out = {}
+        for i in range(1, len(cd)):
+            if _ist_date(cd[i]['time']) == _ist_date(cd[i - 1]['time']) and cd[i - 1]['close'] > 0:
+                out[cd[i]['time']] = cd[i]['close'] / cd[i - 1]['close'] - 1
+        return out
+    ri = rets(idx)
+    rc = {s: rets(d) for s, d in data.items() if d and len(d) >= 40}
+    if len(rc) < 6:
+        return None
+    wts = {s: w for s, w in comp if s in rc}; wsum = sum(wts.values())
+    times = sorted(t for t in ri if all(t in rc[s] for s in rc))
+    rb = {t: sum(wts[s] * rc[s][t] for s in rc) / wsum for t in times}
+    # latest session
+    ld = _ist_date(idx[-1]['time'])
+    ix = [c for c in idx if _ist_date(c['time']) == ld]
+    r_idx = ix[-1]['close'] / ix[0]['open'] - 1
+    rows = []
+    for s, w in comp:
+        d = data.get(s) or []
+        b = [c for c in d if _ist_date(c['time']) == ld]
+        if not b:
+            continue
+        r = b[-1]['close'] / b[0]['open'] - 1
+        rows.append({'sym': s, 'w': w, 'ret': round(r * 100, 2), 'contrib': round(w / wsum * r * 100, 3)})
+    if len(rows) < 6:
+        return None
+    wsum2 = sum(r['w'] for r in rows)
+    r_bask = sum(r['w'] * r['ret'] for r in rows) / wsum2 / 100.0
+    up_w = sum(r['w'] for r in rows if (r['ret'] > 0) == (r_idx > 0)) / wsum2
+    # lead / lag (basket leads index when yesterday's basket explains today's index)
+    tl = [t for t in times]
+    x_b = [rb[t] for t in tl]; x_i = [ri[t] for t in tl]
+    lead = _hf_corr(x_b[:-1], x_i[1:]); lag = _hf_corr(x_i[:-1], x_b[1:]); same = _hf_corr(x_b, x_i)
+    # tracking-gap z-score for the latest session
+    gaps = [ri[t] - rb[t] for t in tl if _ist_date(t) == ld]
+    allg = [ri[t] - rb[t] for t in tl]
+    sdg = (sum((g - sum(allg) / len(allg)) ** 2 for g in allg) / max(1, len(allg) - 1)) ** 0.5 if allg else 0
+    gap_now = (r_idx - r_bask)
+    gap_z = gap_now / (sdg * max(1, len(gaps)) ** 0.5) if sdg > 0 else 0.0
+    top = sorted(rows, key=lambda r: -abs(r['contrib']))
+    narrow = (up_w < 0.45 and abs(r_idx) >= 0.004)
+    res = {'rows': sorted(rows, key=lambda r: -r['w']), 'idxRet': round(r_idx * 100, 2), 'basketRet': round(r_bask * 100, 2), 'gapBps': round(gap_now * 1e4, 1), 'gapZ': round(gap_z, 2),
+           'breadthW': round(up_w * 100), 'narrow': narrow, 'lead': round(lead, 2) if lead is not None else None, 'lag': round(lag, 2) if lag is not None else None, 'same': round(same, 2) if same is not None else None,
+           'top3': [r['sym'] for r in top[:3]], 'coverage': round(wsum2, 1), 'date': ld}
+    _IDX_BASKET_CACHE[tv] = (_zd_time.time(), res)
+    return res
+
+# ---------------- Manipulation footprint ----------------
+def _mp_sessions(c15, vm):
+    by = {}
+    for c in c15:
+        by.setdefault(_ist_date(c['time']), []).append(c)
+    ds = sorted(by)
+    med = sorted(len(by[d]) for d in ds)[len(ds) // 2]
+    return [{'date': d, 'bars': by[d], 'complete': len(by[d]) >= 0.8 * med, 'n': len(by[d])} for d in ds], med
+
+def _dash_manip(tv):
+    from datetime import datetime as _dtm
+    c15 = _dash_candles(tv, '15m')
+    if not c15 or len(c15) < 80:
+        return None
+    fs = _fut_sym(tv)
+    fut = _dash_candles(fs, '15m') if fs else []
+    fmap = {c['time']: c for c in fut} if fut else {}
+    vm = {c['time']: c['volume'] for c in fut} if fut else {}
+    sess, med = _mp_sessions(c15, vm)
+    allr = [c15[i]['close'] / c15[i - 1]['close'] - 1 for i in range(1, len(c15)) if _ist_date(c15[i]['time']) == _ist_date(c15[i - 1]['time'])]
+    bar_sd = (sum(x * x for x in allr) / max(1, len(allr))) ** 0.5
+    tot_v = [sum(_cvol(c, vm) for c in s['bars']) for s in sess]
+    avg_bv = (sum(tot_v) / max(1, sum(s['n'] for s in sess))) or 0.0
+    avg_rng = sum((c['high'] - c['low']) / c['close'] for c in c15) / len(c15)
+    rows = []
+    for s in sess:
+        b = s['bars']; n = len(b)
+        if n < 8:
+            continue
+        k = max(3, int(round(n * 0.4)))
+        m_ret = b[k - 1]['close'] / b[0]['open'] - 1
+        a_ret = b[-1]['close'] / b[n - k]['open'] - 1
+        m_sig = abs(m_ret) >= 1.5 * bar_sd * k ** 0.5
+        rev = bool(s['complete'] and m_sig and m_ret * a_ret < 0 and abs(a_ret) >= 0.6 * abs(m_ret))
+        vols = [_cvol(c, vm) for c in b]; tv_ = sum(vols) or 1.0
+        m_share = sum(vols[:k]) / tv_
+        last3 = sum(vols[-3:]) / tv_
+        end_move = b[-1]['close'] / b[-4]['close'] - 1 if n >= 5 else 0.0
+        mark = bool(s['complete'] and last3 >= 2.0 * 3.0 / n and abs(end_move) >= 1.0 * bar_sd * 3 ** 0.5)
+        spikes = 0
+        for i in range(1, n - 2):
+            c = b[i]; rg = (c['high'] - c['low']) / c['close']
+            rv_ = vols[i] / avg_bv if avg_bv > 0 else 0
+            mv = c['close'] - c['open']
+            if rv_ >= 2.5 and rg >= 2.0 * avg_rng and mv != 0:
+                after = b[i + 2]['close']
+                if (c['close'] - after) * (1 if mv > 0 else -1) >= 0.7 * abs(mv):
+                    spikes += 1
+        dz = None
+        if fmap and all(b[j]['time'] in fmap for j in (0, k - 1)):
+            f_ret = fmap[b[k - 1]['time']]['close'] / fmap[b[0]['time']]['open'] - 1
+            dz = (f_ret - m_ret) / (bar_sd * k ** 0.5 * 0.5) if bar_sd > 0 else 0.0
+        fled = bool(dz is not None and abs(dz) >= 2.0 and dz * m_ret > 0)
+        rows.append({'date': _dtm.utcfromtimestamp(b[0]['time']).strftime('%d %b'), 'complete': s['complete'], 'n': n, 'mRet': round(m_ret * 100, 2), 'aRet': round(a_ret * 100, 2), 'mSig': m_sig,
+                     'reversal': rev, 'rev': ('pump & dump' if m_ret > 0 else 'dump & pump') if rev else '', 'mVolShare': round(m_share * 100), 'lateVolShare': round(last3 * 100), 'mark': mark,
+                     'spikes': spikes, 'futLed': fled, 'futZ': round(dz, 1) if dz is not None else None})
+    if len(rows) < 3:
+        return None
+    done = [r for r in rows if r['complete']]
+    sig = [r for r in done if r['mSig']]
+    rev_n = sum(1 for r in sig if r['reversal'])
+    last = rows[-1]
+    # in-progress read of the latest session
+    ls = sess[-1]['bars']; n_ls = len(ls)
+    frac = n_ls / float(med)
+    ls_k = max(3, int(round(med * 0.4)))
+    cur_ret = ls[-1]['close'] / ls[0]['open'] - 1
+    hi_d, lo_d = max(c['high'] for c in ls), min(c['low'] for c in ls)
+    pv = sum(((c['high'] + c['low'] + c['close']) / 3.0) * (_cvol(c, vm) or 1.0) for c in ls); sv = sum((_cvol(c, vm) or 1.0) for c in ls)
+    vwap = pv / sv
+    px = ls[-1]['close']
+    push = abs(cur_ret) >= 1.5 * bar_sd * min(n_ls, ls_k) ** 0.5
+    phase = 'complete' if frac >= 0.95 else ('afternoon' if frac > 0.6 else ('morning' if frac > 0.2 else 'opening'))
+    basket = None
+    try:
+        basket = _idx_basket(tv)
+    except Exception:
+        basket = None
+    oc = None
+    try:
+        if tv in _SENT_INDEX_BASE:
+            ch = _oc_load(tv, 0)
+            if not ch.get('error'):
+                oc = _oc_analyse(tv, ch, None, None)
+                if oc.get('error'):
+                    oc = None
+    except Exception:
+        oc = None
+    # ---- scoring ----
+    comps = []
+    rate = rev_n / len(sig) if sig else 0.0
+    p1 = 20 * rate + (15 if last['reversal'] else 0)
+    comps.append({'name': 'Morning push then afternoon reversal', 'pts': round(min(35, p1), 1), 'max': 35, 'why': '%d of %d sessions with a significant morning push reversed in the afternoon (%.0f%%)%s' % (rev_n, len(sig), rate * 100, '; the latest session also reversed' if last['reversal'] else '')})
+    spk = sum(r['spikes'] for r in done) / max(1, len(done))
+    comps.append({'name': 'Volume-spike-and-fade bars', 'pts': round(min(20, spk * 10), 1), 'max': 20, 'why': '%.1f high-volume spike bars per session fully retraced within 2 bars' % spk})
+    if fmap:
+        fr = sum(1 for r in done if r['futLed']) / max(1, len(done))
+        comps.append({'name': 'Futures-led morning moves', 'pts': round(15 * min(1.0, fr * 2), 1), 'max': 15, 'why': '%.0f%% of sessions had futures outrunning spot by > 2 sigma in the morning' % (fr * 100)})
+    mk = sum(1 for r in done if r['mark']) / max(1, len(done))
+    comps.append({'name': 'Late-session marking', 'pts': round(10 * min(1.0, mk * 3), 1), 'max': 10, 'why': '%.0f%% of sessions had a volume surge and directional move in the final 45 minutes' % (mk * 100)})
+    if basket:
+        pb = 15 if basket['narrow'] else (7 if (basket['breadthW'] < 60 and abs(basket['idxRet']) >= 0.4) else 0)
+        comps.append({'name': 'Narrow-breadth index move', 'pts': pb, 'max': 15, 'why': 'index %+.2f%%; %d%% of heavyweight weight moved with it (largest contributors: %s)' % (basket['idxRet'], basket['breadthW'], ', '.join(basket['top3']))})
+    if oc:
+        pin = (abs(oc['spot'] - oc['maxPain']) / oc['spot'] <= 0.003 and oc['dte'] <= 1.5) if oc.get('maxPain') else False
+        comps.append({'name': 'Expiry pinning', 'pts': 10 if pin else 0, 'max': 10, 'why': 'spot %.0f vs max pain %s with %.1f days to expiry' % (oc['spot'], oc.get('maxPain'), oc['dte'])})
+    score = sum(c['pts'] for c in comps); mx = sum(c['max'] for c in comps)
+    pct = round(score / mx * 100) if mx else 0
+    label = 'HIGH' if pct >= 50 else ('MODERATE' if pct >= 25 else 'LOW')
+    # ---- plan: fade an extended push once it loses VWAP ----
+    atr = _bt_atr_series(c15)[-1] or px * 0.002
+    sg = -1 if cur_ret > 0 else 1                      # fade direction
+    r2 = lambda v: round(v, 2)
+    plans = []
+    def fplan(sgn, active):
+        if sgn < 0:   # fade an up-push: SHORT
+            entry = min(px, vwap) if active else vwap
+            sl = hi_d + 0.25 * atr
+            dist = sl - entry
+            dist = max(dist, 0.8 * atr); sl = entry + dist
+        else:
+            entry = max(px, vwap) if active else vwap
+            sl = lo_d - 0.25 * atr
+            dist = entry - sl
+            dist = max(dist, 0.8 * atr); sl = entry - dist
+        op = ls[0]['open']
+        tp1 = vwap if abs(entry - vwap) > 0.3 * atr else entry + sgn * 1.0 * dist
+        if (tp1 - entry) * sgn < 0.8 * dist:
+            tp1 = entry + sgn * 1.0 * dist
+        tp2 = op if (op - entry) * sgn > (tp1 - entry) * sgn + 0.3 * dist else entry + sgn * 2.0 * dist
+        return {'side': 'LONG' if sgn > 0 else 'SHORT', 'label': 'Fade the %s push' % ('up' if sgn < 0 else 'down'), 'active': active, 'kind': 'signal' if active else 'conditional',
+                'entryType': ('%s at %.2f - trigger met' % (('SELL' if sgn < 0 else 'BUY'), entry)) if active else ('%s only on a 15m close %s VWAP %.2f' % (('SELL' if sgn < 0 else 'BUY'), 'below' if sgn < 0 else 'above', vwap)),
+                'entry': r2(entry), 'sl': r2(sl), 'tp1': r2(tp1), 'tp2': r2(tp2), 'risk': r2(dist), 'riskBps': round(dist / entry * 1e4, 1), 'rr1': r2(abs(tp1 - entry) / dist), 'rr2': r2(abs(tp2 - entry) / dist),
+                'trigger': 'Stop beyond the session %s (%.2f); TP1 = VWAP / 1R, TP2 = the session open / 2R. Only meaningful when the footprint score is MODERATE or HIGH.' % ('high' if sgn < 0 else 'low', hi_d if sgn < 0 else lo_d)}
+    extended = push and phase in ('morning', 'afternoon') and abs(px / vwap - 1) >= 0.0015
+    lost_vwap = (px < vwap) if cur_ret > 0 else (px > vwap)
+    active = bool(extended and lost_vwap and pct >= 25)
+    plans.append(fplan(sg, active))
+    if not push:
+        plans.append(fplan(-sg, False))
+    # ---- commentary ----
+    C = []
+    C.append({'title': 'Manipulation-footprint verdict', 'text': '%s footprint (%d%% of the measurable evidence; %d/%d points). %s' % (label, pct, round(score), mx,
+             'The recent price/volume behaviour of %s repeatedly shows an engineered-looking shape: a one-sided morning move that fully unwinds later in the day.' % tv if label == 'HIGH' else
+             ('Some pump-and-fade characteristics are present, but not consistently.' if label == 'MODERATE' else 'No consistent pump-and-dump pattern in the available sessions.'))})
+    C.append({'title': 'Important caveat', 'text': 'This detects a statistical FOOTPRINT, not intent. The same shape comes from legitimate large-order execution, hedging flows, news reversals and expiry-day option hedging. Nothing here proves manipulation by anyone; use it as a risk flag (do not chase a one-sided push that matches the footprint) and not as an accusation.'})
+    C.append({'title': 'Session scan', 'text': '%d sessions of 15-minute bars (%d complete, %d with a significant morning push, %d of those reversed). Morning = first %d bars, afternoon = last %d. Latest session (%s): morning %+.2f%%, afternoon %+.2f%%%s.' % (
+        len(rows), len(done), len(sig), rev_n, ls_k, ls_k, last['date'], last['mRet'], last['aRet'], (', pattern: ' + last['rev']) if last['reversal'] else '')})
+    C.append({'title': 'Where the session is now', 'text': 'Latest session is %.0f%% complete (phase: %s). Price %.2f is %s VWAP %.2f; day range %.2f - %.2f; return so far %+.2f%%. %s' % (
+        min(frac, 1) * 100, phase, px, 'above' if px > vwap else 'below', vwap, lo_d, hi_d, cur_ret * 100,
+        ('A significant %s push is in place%s.' % ('up' if cur_ret > 0 else 'down', ' and price has lost VWAP - the fade trigger is live' if active else ' - the fade trigger is not yet met (needs a close back through VWAP)')) if push else 'No unusually large one-sided push yet.')})
+    if basket:
+        C.append({'title': 'Breadth vs the index', 'text': 'Proxy basket of %d heavyweights (%.0f%% of index weight, approximate): index %+.2f%% vs basket %+.2f%% (gap %+.1f bps, z %+.1f). %d%% of the basket weight moved with the index. 15m lead/lag correlation: basket-leads-index %s, index-leads-basket %s. %s' % (
+            len(basket['rows']), basket['coverage'], basket['idxRet'], basket['basketRet'], basket['gapBps'], basket['gapZ'], basket['breadthW'], basket['lead'], basket['lag'],
+            'Only a few names are carrying the index - a narrow move is easier to reverse.' if basket['narrow'] else 'The move is broad-based, which argues against a single-name push.')})
+    if oc:
+        C.append({'title': 'Options context', 'text': 'Nearest expiry %s (%.1f days): max pain %s vs spot %.2f, PCR %s, ATM IV %.1f%%. Large short-option books benefit when price pins near max pain into expiry; compare that with the morning push direction.' % (oc['expiry'], oc['dte'], oc.get('maxPain'), oc['spot'], oc.get('pcr'), oc['atmIV'])})
+    elif tv in _SENT_INDEX_BASE:
+        C.append({'title': 'Options context', 'text': 'Option-chain data was not reachable (connect Zerodha), so expiry pinning could not be scored.'})
+    p0 = plans[0]
+    C.append({'title': 'Trade plan (Entry / SL / TP)', 'text': '%s %s. Stop %.2f, TP1 %.2f (%.1fR), TP2 %.2f (%.1fR). %s' % (
+        p0['side'], p0['entryType'], p0['sl'], p0['tp1'], p0['rr1'], p0['tp2'], p0['rr2'],
+        'The footprint is %s, so this is a tactical fade of a stretched move, not a trend call.' % label.lower() if (push or active) else 'There is no stretched one-sided move right now, so both plans are conditional on a push forming.')})
+    C.append({'title': 'How to use it', 'text': 'HIGH/MODERATE: avoid chasing the first big move, wait for VWAP to fail, size small, and expect violent reversals around the last 45 minutes and on expiry days. LOW: treat moves as ordinary and use the trend analyses.'})
+    C.append({'title': 'Method', 'text': 'Deterministic statistics on ~%d 15-minute candles (%s%s). Components: morning-push/afternoon-reversal rate, volume-spike-and-retrace bars, futures-vs-spot morning divergence, late-session marking, narrow breadth vs a proxy heavyweight basket (approximate weights), and expiry pinning from the option chain when available. Educational model, not financial advice.' % (
+        len(c15), tv, (' with ' + fs + ' futures') if fmap else '')})
+    return {'score': round(score), 'maxScore': mx, 'pct': pct, 'label': label, 'components': comps, 'sessions': rows[-12:], 'latest': {'phase': phase, 'frac': round(min(frac, 1) * 100), 'price': r2(px), 'vwap': r2(vwap), 'retPct': round(cur_ret * 100, 2), 'push': push, 'dayHigh': r2(hi_d), 'dayLow': r2(lo_d), 'fadeLive': active},
+            'basket': basket, 'options': ({'maxPain': oc.get('maxPain'), 'dte': oc['dte'], 'pcr': oc.get('pcr')} if oc else None), 'plans': plans, 'comments': C}
+
+@app.route('/api/dashboard/manipulation', methods=['GET'])
+@login_required
+def dashboard_manipulation():
+    import re as _re
+    tv = (request.args.get('tv') or '').strip().upper()
+    if not _re.fullmatch(_DASH_TV_SYM_RE, tv):
+        return jsonify({'success': False, 'error': 'Run Analyse first'}), 400
+    try:
+        r = _dash_manip(tv)
+    except Exception as e:
+        return jsonify({'success': False, 'error': 'Manipulation-footprint analysis failed: ' + str(e)[:200]}), 500
+    if not r:
+        return jsonify({'success': False, 'error': 'Not enough multi-session 15-minute history for ' + tv}), 502
+    r.update({'success': True, 'tvSymbol': tv})
+    return jsonify(r)
+
+# ---------------- Arbitrage / market-making ----------------
+def _arb_expiry_after(dt):
+    from datetime import timedelta as _td, date as _date
+    def last_tue(y, m):
+        d = _date(y + (m == 12), (m % 12) + 1, 1) - _td(days=1)
+        while d.weekday() != 1:
+            d -= _td(days=1)
+        return datetime(d.year, d.month, d.day, 15, 30)
+    e = last_tue(dt.year, dt.month)
+    return e if e > dt else last_tue(dt.year + (dt.month == 12), (dt.month % 12) + 1)
+
+def _arb_monthly_expiry():
+    """Assumed monthly F&O expiry: last Tuesday of the month (NSE since Sept 2025), 15:30 IST."""
+    from datetime import timedelta as _td, date as _date
+    now = _tg_now_ist().replace(tzinfo=None)
+    def last_tue(y, m):
+        d = _date(y + (m == 12), (m % 12) + 1, 1) - _td(days=1)
+        while d.weekday() != 1:
+            d -= _td(days=1)
+        return datetime(d.year, d.month, d.day, 15, 30)
+    e = last_tue(now.year, now.month)
+    if e <= now:
+        e = last_tue(now.year + (now.month == 12), (now.month % 12) + 1)
+    return e, max((e - now).total_seconds() / 86400.0, 0.05)
+
+def _mm_sim(cd, h_bps, fee_bps, cap=3):
+    n = len(cd); cash = 0.0; inv = 0; fills = 0; pnl = []; peak = dd = 0.0; adv = []; last_mtm = 0.0
+    px0 = cd[0]['close']
+    pend = []
+    for t in range(1, n):
+        ref = cd[t - 1]['close']; h = ref * h_bps / 1e4
+        bid, ask = ref - h, ref + h; thr = 0.2 * h
+        c = cd[t]
+        if inv < cap and c['low'] < bid - thr:
+            cash -= bid + ref * fee_bps / 1e4; inv += 1; fills += 1
+            if t + 1 < n: adv.append((cd[t + 1]['close'] - bid) / ref * 1e4)
+        if inv > -cap and c['high'] > ask + thr:
+            cash += ask - ref * fee_bps / 1e4; inv -= 1; fills += 1
+            if t + 1 < n: adv.append((ask - cd[t + 1]['close']) / ref * 1e4)
+        mtm = cash + inv * c['close']
+        pnl.append(mtm - last_mtm); last_mtm = mtm
+        peak = max(peak, mtm); dd = max(dd, peak - mtm)
+    tot = last_mtm / px0 * 1e4
+    return {'fills': fills, 'fillRate': round(fills / max(1, n - 1) * 100), 'totalBps': round(tot, 1), 'perFillBps': round(tot / fills, 2) if fills else 0.0, 'ddBps': round(dd / px0 * 1e4, 1),
+            'endInv': inv, 'advBps': round(sum(adv) / len(adv), 2) if adv else None}
+
+def _dash_arb(tv, cost_bps=10.0, rf=0.065):
+    r2 = lambda v: round(v, 2)
+    out = {'basis': None, 'parity': None, 'basket': None, 'mm': None, 'plans': [], 'notes': []}
+    C = []; summary = []
+    spot5 = _dash_candles(tv, '5m')
+    # ---- 1) spot-futures basis ----
+    fs = _fut_sym(tv)
+    if fs and spot5:
+        fut5 = _dash_candles(fs, '5m')
+        fm = {c['time']: c['close'] for c in fut5} if fut5 else {}
+        pairs = [(c['time'], c['close'], fm[c['time']]) for c in spot5 if c['time'] in fm and 33300 <= c['time'] % 86400 < 55800]   # NSE cash hours only (09:15-15:30); TradingView stamps NSE bars in exchange-local time
+        if len(pairs) >= 60:
+            q = 0.013 if tv in _IDX_WEIGHTS or tv in _SENT_INDEX_BASE else 0.01
+            from datetime import datetime as _dtm
+            def t_days(ts):
+                dt = _dtm.utcfromtimestamp(ts)                  # already exchange-local
+                e = _arb_expiry_after(dt)
+                return max((e - dt).total_seconds() / 86400.0, 0.05)
+            # deviation of the basis from the cost-of-carry fair value, in bps of spot (removes the time decay and contract rollovers)
+            dev = [((f - s) - s * (rf - q) * t_days(ts) / 365.0) / s * 1e4 for ts, s, f in pairs]
+            S, F = pairs[-1][1], pairs[-1][2]
+            W = dev[-100:]                                       # trailing ~1.3 sessions: the carry relationship drifts, so use a local mean
+            mu = sum(W) / len(W); sd = (sum((x - mu) ** 2 for x in W) / (len(W) - 1)) ** 0.5
+            z = (dev[-1] - mu) / sd if sd > 0 else 0.0
+            x = [v - mu for v in W]
+            den = sum(v * v for v in x[:-1]); phi = (sum(x[i] * x[i - 1] for i in range(1, len(x))) / den) if den > 0 else 0.0
+            hl = (-math.log(2) / math.log(phi)) if 0 < phi < 1 else None
+            exp_dt, T = _arb_monthly_expiry()
+            fair = S * (rf - q) * T / 365.0
+            basis = F - S
+            mis = basis - fair
+            mis_bps = mis / S * 1e4
+            carry_ann = basis / S / (T / 365.0) * 100
+            net = abs(mis_bps) - cost_bps
+            direction = 'FUTURES RICH' if mis > 0 else 'FUTURES CHEAP'
+            plans = []
+            sdp = sd / 1e4 * S                                   # sd of the deviation in index points
+            for sgn in (-1, 1):
+                zt = 2.0 * (-sgn)                                # entry z-level for this side
+                active = (z * (-sgn) >= 2.0)
+                cz = abs(z) if active else 2.0
+                entry = F if active else S + fair + (mu + zt * sd) / 1e4 * S
+                tp1 = entry + sgn * max(cz - 1.0, 0.3) * sdp
+                tp2 = entry + sgn * max(cz, 0.6) * sdp
+                sl = entry - sgn * max(3.5 - cz, 0.5) * sdp
+                dist = abs(entry - sl)
+                if dist <= 0:
+                    continue
+                plans.append({'side': 'LONG' if sgn > 0 else 'SHORT', 'label': 'Basis reversion (futures leg)', 'active': active, 'kind': 'signal' if active else 'conditional',
+                              'entryType': ('%s futures at %.2f - basis z %+.1f' % ('BUY' if sgn > 0 else 'SELL', entry, z)) if active else ('%s futures at %.2f when the basis deviation reaches %+.0f sigma' % ('BUY' if sgn > 0 else 'SELL', entry, zt)),
+                              'entry': r2(entry), 'sl': r2(sl), 'tp1': r2(tp1), 'tp2': r2(tp2), 'risk': r2(dist), 'riskBps': round(dist / entry * 1e4, 1), 'rr1': r2(abs(tp1 - entry) / dist), 'rr2': r2(abs(tp2 - entry) / dist),
+                              'trigger': 'Spread trade: assumes spot is flat or hedged (hold the opposite spot / ETF leg). TP1 = deviation back to 1 sigma, TP2 = deviation at its mean (%+.1f bps), SL = 3.5 sigma.' % mu})
+            out['basis'] = {'fut': fs, 'spot': r2(S), 'futPrice': r2(F), 'basisPts': r2(basis), 'basisPct': round(basis / S * 100, 3), 'devNowBps': round(dev[-1], 1), 'mean': round(mu, 1), 'sd': round(sd, 1), 'z': round(z, 2), 'phi': round(phi, 3),
+                            'halfLifeBars': round(hl, 1) if hl else None, 'halfLifeMin': round(hl * 5) if hl else None, 'daysToExpiry': round(T, 1), 'expiry': exp_dt.strftime('%d %b %Y'), 'fairPts': r2(fair), 'misPts': r2(mis),
+                            'misBps': round(mis_bps, 1), 'carryAnnPct': round(carry_ann, 1), 'netEdgeBps': round(net, 1), 'costBps': cost_bps, 'bars': len(pairs)}
+            out['plans'] += plans
+            C.append({'title': 'Spot-futures basis', 'text': '%s futures %.2f vs spot %.2f: basis %+.2f pts (%+.3f%%), implied carry %.1f%% p.a. over %.1f days to the assumed %s expiry. Fair basis at %.1f%% risk-free less %.1f%% yield is %.2f pts, so the futures are %s by %.2f pts (%+.1f bps). %s' % (
+                fs, F, S, basis, basis / S * 100, carry_ann, T, exp_dt.strftime('%d %b'), rf * 100, q * 100, fair, 'rich' if mis > 0 else 'cheap', abs(mis), mis_bps,
+                'After ~%.0f bps of round-trip costs the %s cash-and-carry leaves about %.1f bps (%.1f%% annualised) - %s.' % (cost_bps, 'sell-futures / buy-spot' if mis > 0 else 'buy-futures / sell-spot', net, net / (T / 365.0) / 100, 'worth watching for an institution with cheap basket execution' if net > 0 else 'not actionable'))})
+            C.append({'title': 'Basis mean-reversion (stat-arb)', 'text': 'Measured against the carry-model fair value over the last %d five-minute bars (cash hours), the basis deviation averages %+.1f bps (sd %.1f bps) and is now %+.1f sigma from that mean. AR(1) coefficient %.2f -> %s. %s' % (
+                len(W), mu, sd, z, phi, ('half-life of about %.0f bars (~%d minutes), so the spread %s' % (hl, hl * 5, 'snaps back within the hour' if hl * 5 <= 60 else 'reverts slowly - hold times are long')) if hl else 'no reliable mean reversion within the sample',
+                ('Entry is live: %s futures, targeting the mean.' % ('SELL' if z > 0 else 'BUY')) if abs(z) >= 2 else 'No entry yet - the plans are conditional at +/-2 sigma.')})
+            summary.append({'module': 'Spot-futures basis', 'signal': '%s %+.1f bps vs fair; deviation z %+.1f' % (direction.lower(), mis_bps, z), 'edgeBps': round(net, 1), 'actionable': bool(net > 0 or abs(z) >= 2)})
+        else:
+            out['notes'].append('Spot/futures overlap was too short to measure the basis.')
+    else:
+        out['notes'].append('Basis analysis needs an NSE symbol with listed futures (index or F&O stock).')
+    # ---- 2) put-call parity (needs a chain) ----
+    ch = _oc_load(tv, 0) if (tv in _SENT_INDEX_BASE or tv.startswith('NSE:')) else {'error': 'no options'}
+    if ch and not ch.get('error') and len(ch['rows']) >= 5:
+        S = ch['spot']; dte = _oc_dte(ch['expiry']); T = dte / 365.0; q = 0.013 if tv in _SENT_INDEX_BASE else 0.01
+        rows = sorted(ch['rows'], key=lambda r: r['strike'])
+        ai = min(range(len(rows)), key=lambda j: abs(rows[j]['strike'] - S))
+        win = [r for r in rows[max(0, ai - 6):ai + 7] if r['ceLTP'] > 0 and r['peLTP'] > 0]
+        if len(win) >= 4:
+            fwd_fair = S * math.exp((rf - q) * T)
+            devs = []
+            for r in win:
+                k = r['strike']; obs = r['ceLTP'] - r['peLTP']; fair_cp = (fwd_fair - k) * math.exp(-rf * T)
+                devs.append({'strike': k, 'obs': r2(obs), 'fair': r2(fair_cp), 'dev': r2(obs - fair_cp), 'impFwd': r2(k + obs * math.exp(rf * T))})
+            vals = sorted(d['dev'] for d in devs); med = vals[len(vals) // 2]
+            mad = sorted(abs(v - med) for v in vals)[len(vals) // 2] or 1e-9
+            cost_pts = S * 0.0004 + 0.0
+            best = max(devs, key=lambda d: abs(d['dev'] - med))
+            imp_f = sum(d['impFwd'] for d in devs) / len(devs)
+            edge = abs(best['dev'] - med)
+            direction = 'CONVERSION' if best['dev'] > med else 'REVERSAL'
+            sgn = -1 if best['dev'] > med else 1
+            entry = best['obs']; fairv = best['obs'] - (best['dev'] - med)
+            sl = entry - sgn * 0.75 * edge; tp1 = entry + sgn * 0.5 * edge; tp2 = fairv
+            out['parity'] = {'expiry': ch['expiry'], 'dte': round(dte, 1), 'spot': r2(S), 'fairFwd': r2(fwd_fair), 'impliedFwd': r2(imp_f), 'fwdGap': r2(imp_f - fwd_fair), 'medianDev': r2(med), 'mad': r2(mad), 'rows': devs,
+                             'best': {'strike': best['strike'], 'edge': r2(edge), 'direction': direction, 'costPts': r2(cost_pts), 'net': r2(edge - cost_pts)}, 'source': ch['source']}
+            plan = {'side': 'SHORT' if sgn < 0 else 'LONG', 'label': direction.title() + ' at ' + ('%.0f' % best['strike']), 'active': bool(edge > 1.5 * cost_pts), 'kind': 'signal' if edge > 1.5 * cost_pts else 'conditional',
+                    'entryType': '%s the synthetic forward (%s %.0f CE / %s %.0f PE, hedge with the future/spot) at C-P = %.2f' % ('SELL' if sgn < 0 else 'BUY', 'sell' if sgn < 0 else 'buy', best['strike'], 'buy' if sgn < 0 else 'sell', best['strike'], entry),
+                    'entry': r2(entry), 'sl': r2(sl), 'tp1': r2(tp1), 'tp2': r2(tp2), 'risk': r2(abs(entry - sl)), 'riskBps': round(abs(entry - sl) / S * 1e4, 1), 'rr1': r2(abs(tp1 - entry) / max(abs(entry - sl), 1e-9)), 'rr2': r2(abs(tp2 - entry) / max(abs(entry - sl), 1e-9)),
+                    'trigger': 'Levels are the synthetic-forward premium (call minus put). TP2 = parity-fair value; SL = abort if the mismatch widens by 75%%. Edge %.2f pts vs ~%.2f pts of costs - %s.' % (edge, cost_pts, 'worth a look only with a very low-cost, simultaneous execution' if edge > 1.5 * cost_pts else 'below the cost of trading four legs, so NOT actionable')}
+            out['plans'].append(plan)
+            C.append({'title': 'Put-call parity', 'text': 'Using %s options (%.1f days) around the money, the forward implied by call-minus-put is %.2f against a fair forward of %.2f (gap %+.2f). Strike-to-strike deviation is %.2f pts (MAD); the largest outlier is the %.0f strike at %.2f pts from the median -> a %s candidate. Estimated trading cost is ~%.2f pts, so net %.2f pts: %s.' % (
+                ch['expiry'], dte, imp_f, fwd_fair, imp_f - fwd_fair, mad, best['strike'], edge, direction.lower(), cost_pts, edge - cost_pts,
+                'a theoretical edge exists but legging risk, bid-ask spreads and margin usually erase it' if edge > cost_pts else 'no arbitrage after costs - the chain is efficiently priced, as expected')})
+            summary.append({'module': 'Put-call parity', 'signal': '%s %.0f, outlier %.2f pts' % (direction.lower(), best['strike'], edge), 'edgeBps': round((edge - cost_pts) / S * 1e4, 1), 'actionable': bool(edge > 1.5 * cost_pts)})
+    else:
+        out['notes'].append('Put-call parity skipped: ' + ((ch or {}).get('error') or 'chain too thin'))
+    # ---- 3) index vs constituents ----
+    bk = None
+    try:
+        bk = _idx_basket(tv)
+    except Exception:
+        bk = None
+    if bk:
+        out['basket'] = bk
+        sig = abs(bk['gapZ']) >= 2
+        px = spot5[-1]['close'] if spot5 else None
+        if sig and px:
+            sgn = -1 if bk['gapBps'] > 0 else 1
+            gp = abs(bk['gapBps']) / 1e4 * px
+            e = px; sl = e - sgn * 0.75 * gp; t1 = e + sgn * 0.5 * gp; t2 = e + sgn * gp
+            out['plans'].append({'side': 'LONG' if sgn > 0 else 'SHORT', 'label': 'Index vs basket convergence', 'active': True, 'kind': 'signal', 'entryType': '%s the index at %.2f (index %s its heavyweight basket by %.1f bps)' % ('BUY' if sgn > 0 else 'SELL', e, 'ahead of' if sgn < 0 else 'behind', abs(bk['gapBps'])),
+                                 'entry': r2(e), 'sl': r2(sl), 'tp1': r2(t1), 'tp2': r2(t2), 'risk': r2(abs(e - sl)), 'riskBps': round(abs(e - sl) / e * 1e4, 1), 'rr1': r2(abs(t1 - e) / abs(e - sl)), 'rr2': r2(abs(t2 - e) / abs(e - sl)),
+                                 'trigger': 'Fair-value gap trade: the proxy basket (%.0f%% of weight) is the benchmark; TP2 closes the whole gap, SL widens it by 75%%.' % bk['coverage']})
+        C.append({'title': 'Index vs constituents', 'text': 'Today the index is %+.2f%% and the weighted heavyweight basket %+.2f%% (gap %+.1f bps, z %+.1f). %d%% of basket weight moved with the index. Lead/lag (15m): basket->index %s, index->basket %s, same-bar %s. %s' % (
+            bk['idxRet'], bk['basketRet'], bk['gapBps'], bk['gapZ'], bk['breadthW'], bk['lead'], bk['lag'], bk['same'],
+            ('The gap is statistically stretched - the index (or its futures) is out of line with its components.' if sig else 'Index and components are tracking each other normally.') + (' Futures/index led by a few names (narrow breadth).' if bk['narrow'] else ''))})
+        summary.append({'module': 'Index vs constituents', 'signal': 'gap %+.1f bps (z %+.1f), breadth %d%%' % (bk['gapBps'], bk['gapZ'], bk['breadthW']), 'edgeBps': round(abs(bk['gapBps']) - cost_bps, 1) if sig else 0.0, 'actionable': bool(sig)})
+    # ---- 4) market-making simulation on 1m ----
+    m1 = _dash_candles(tv, '1m')
+    if m1 and len(m1) >= 120:
+        px = m1[-1]['close']
+        hf = None
+        try:
+            hf = _dash_hft(tv)
+        except Exception:
+            hf = None
+        spread = hf['stats']['spreadBps'] if hf else 2.0
+        fee = 1.0
+        base_h = max(spread / 2.0, 0.5)
+        grid = []
+        for mult in (0.5, 1.0, 1.5, 2.0, 3.0, 4.5, 6.0):
+            h = base_h * mult
+            s_ = _mm_sim(m1, h, fee)
+            s_['halfBps'] = round(h, 2); s_['mult'] = mult
+            s_['score'] = s_['totalBps'] - 0.5 * s_['ddBps']
+            grid.append(s_)
+        best = max(grid, key=lambda g_: g_['score'])
+        atr1 = _bt_atr_series(m1)[-1] or px * 0.0005
+        h = px * best['halfBps'] / 1e4
+        bid, ask = px - h, px + h
+        viable = best['totalBps'] > 0 and (best['perFillBps'] or 0) > 0
+        out['mm'] = {'spreadBps': round(spread, 1), 'feeBps': fee, 'bestHalfBps': best['halfBps'], 'grid': grid, 'best': best, 'bid': r2(bid), 'ask': r2(ask), 'mid': r2(px), 'bars': len(m1), 'viable': viable}
+        out['plans'].append({'side': 'LONG', 'label': 'Market-making bid', 'active': False, 'kind': 'conditional', 'entryType': 'BID limit at %.2f (mid - %.1f bps), max inventory 3 units' % (bid, best['halfBps']),
+                             'entry': r2(bid), 'sl': r2(bid - 1.5 * atr1), 'tp1': r2(px), 'tp2': r2(ask), 'risk': r2(1.5 * atr1), 'riskBps': round(1.5 * atr1 / bid * 1e4, 1), 'rr1': r2((px - bid) / (1.5 * atr1)), 'rr2': r2((ask - bid) / (1.5 * atr1)),
+                             'trigger': 'Quote both sides; when the bid fills, sell it back at mid (TP1) or at the offer (TP2). Flatten inventory if price falls 1.5 ATR(1m) below the fill.'})
+        out['plans'].append({'side': 'SHORT', 'label': 'Market-making offer', 'active': False, 'kind': 'conditional', 'entryType': 'OFFER limit at %.2f (mid + %.1f bps)' % (ask, best['halfBps']),
+                             'entry': r2(ask), 'sl': r2(ask + 1.5 * atr1), 'tp1': r2(px), 'tp2': r2(bid), 'risk': r2(1.5 * atr1), 'riskBps': round(1.5 * atr1 / ask * 1e4, 1), 'rr1': r2((ask - px) / (1.5 * atr1)), 'rr2': r2((ask - bid) / (1.5 * atr1)),
+                             'trigger': 'Mirror of the bid: buy back at mid (TP1) or at the bid (TP2); flatten if price rises 1.5 ATR(1m) above the fill.'})
+        C.append({'title': 'Market-making simulation', 'text': 'Quoting both sides around the prior close on %d one-minute bars (inventory cap 3, fees %.1f bps/side). Best half-spread %.1f bps (%.1fx the estimated half-spread): %d fills (%d%% of bars), %+.1f bps total, %+.2f bps per fill, worst drawdown %.1f bps. Average move against a fill in the next minute: %s bps (adverse selection). %s' % (
+            len(m1), fee, best['halfBps'], best['mult'], best['fills'], best['fillRate'], best['totalBps'], best['perFillBps'], best['ddBps'], best['advBps'] if best['advBps'] is not None else 'n/a',
+            'The sim is profitable, but it is optimistic: it ignores queue position and assumes fills whenever price trades through the quote.' if viable else 'Not profitable after fees and inventory risk - quoting this symbol from a retail seat would lose money.')})
+        summary.append({'module': 'Market making (1m sim)', 'signal': 'half-spread %.1f bps: %+.1f bps total, %d fills' % (best['halfBps'], best['totalBps'], best['fills']), 'edgeBps': best['perFillBps'], 'actionable': False})
+    else:
+        out['notes'].append('Market-making simulation needs 120+ one-minute bars.')
+    if not summary:
+        return None
+    C.append({'title': 'Reality check', 'text': 'Firms that run these strategies do so with exchange co-location, direct basket execution, margin netting, zero-latency hedging and fee rebates. From retail data the measured edges are almost always smaller than the real costs, which is exactly why they persist. Treat this as a map of where the market is out of line, not as a risk-free profit source: legging risk, basis blow-outs and margin calls are the real risks.'})
+    C.append({'title': 'Method', 'text': 'Basis: TradingView spot and continuous futures (%d 5m bars), carry model at %.1f%% risk-free, assumed last-Tuesday monthly expiry, %.0f bps round-trip cost. Parity: forward implied by call-minus-put across +/-6 strikes vs the fair forward. Basket: ~10 heavyweights with approximate weights. Market making: 1m bar simulation with a tick-through fill rule. Educational model, not financial advice.' % (out['basis']['bars'] if out['basis'] else 0, rf * 100, cost_bps)})
+    out['summary'] = summary; out['comments'] = C
+    return out
+
+@app.route('/api/dashboard/arbitrage', methods=['GET'])
+@login_required
+def dashboard_arbitrage():
+    import re as _re
+    tv = (request.args.get('tv') or '').strip().upper()
+    if not _re.fullmatch(_DASH_TV_SYM_RE, tv):
+        return jsonify({'success': False, 'error': 'Run Analyse first'}), 400
+    try:
+        r = _dash_arb(tv)
+    except Exception as e:
+        return jsonify({'success': False, 'error': 'Arbitrage analysis failed: ' + str(e)[:200]}), 500
+    if not r:
+        return jsonify({'success': False, 'error': 'No arbitrage / market-making data available for ' + tv + ' (needs NSE futures, an option chain or 1-minute candles).'}), 502
     r.update({'success': True, 'tvSymbol': tv})
     return jsonify(r)
 
@@ -27109,6 +27630,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
               <input id="mvGsIv" type="number" min="3" max="300" step="0.1" placeholder="IV % (optional)" title="Implied volatility of the ATM straddle. Leave empty to use the live option chain (indices, when reachable) or a modelled value." style="width:118px;padding:6px 8px;border:1px solid #e6e1d6;border-radius:8px;font-size:12px"></span>
             <span style="display:inline-flex;gap:4px;align-items:center"><button class="mv-analyse-btn" id="mvOcBtn" type="button">Option chain</button>
               <select id="mvOcExp" title="Which expiry to analyse" style="padding:6px 8px;border:1px solid #e6e1d6;border-radius:8px;font-size:12px"><option value="0">Nearest expiry</option><option value="1">Next expiry</option></select></span>
+            <button class="mv-analyse-btn" id="mvMpBtn" type="button">Manipulation detector</button>
+            <button class="mv-analyse-btn" id="mvArBtn" type="button">Arbitrage &amp; market making</button>
             <button class="mv-analyse-btn" id="mvScBtn" type="button">Scalping</button>
             <button class="mv-analyse-btn" id="mvHfBtn" type="button">High frequency analysis</button>
             <span style="display:inline-flex;gap:4px;align-items:center;flex-wrap:wrap"><button class="mv-analyse-btn" id="mvPsBtn" type="button">Position size</button>
@@ -27136,6 +27659,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <div id="mvGpOut" style="margin-top:12px"></div>
           <div id="mvGsOut" style="margin-top:12px"></div>
           <div id="mvOcOut" style="margin-top:12px"></div>
+          <div id="mvMpOut" style="margin-top:12px"></div>
+          <div id="mvArOut" style="margin-top:12px"></div>
           <div id="mvScOut" style="margin-top:12px"></div>
           <div id="mvHfOut" style="margin-top:12px"></div>
           <div id="mvPsOut" style="margin-top:12px"></div>
@@ -27383,7 +27908,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       body.innerHTML = '<div class="mv-unavail">Analysing…</div>';
       if (free) {
         curTv = null; curPlan = null;
-        ['mvSymbolActions', 'mvQuantOut', 'mvPredOut', 'mvOverallOut', 'mvAlgoOut', 'mvSentOut', 'mvFlowOut', 'mvPlanOut', 'mvBtOut', 'mvSrOut', 'mvRsOut', 'mvMcOut', 'mvVfOut', 'mvSeOut', 'mvPaOut', 'mvGpOut', 'mvGsOut', 'mvOcOut', 'mvScOut', 'mvHfOut', 'mvPsOut', 'mvPdfMsg'].forEach(function(id) { var e = document.getElementById(id); if (e) { e.style.display = id === 'mvSymbolActions' ? 'none' : ''; if (id !== 'mvSymbolActions') e.innerHTML = ''; } });
+        ['mvSymbolActions', 'mvQuantOut', 'mvPredOut', 'mvOverallOut', 'mvAlgoOut', 'mvSentOut', 'mvFlowOut', 'mvPlanOut', 'mvBtOut', 'mvSrOut', 'mvRsOut', 'mvMcOut', 'mvVfOut', 'mvSeOut', 'mvPaOut', 'mvGpOut', 'mvGsOut', 'mvOcOut', 'mvMpOut', 'mvArOut', 'mvScOut', 'mvHfOut', 'mvPsOut', 'mvPdfMsg'].forEach(function(id) { var e = document.getElementById(id); if (e) { e.style.display = id === 'mvSymbolActions' ? 'none' : ''; if (id !== 'mvSymbolActions') e.innerHTML = ''; } });
       }
       resultCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       if (btn) btn.disabled = true;
@@ -27948,20 +28473,67 @@ HTML_PAGE = r"""<!DOCTYPE html>
         d.components.map(function(c) { return '<tr><td>' + esc(c.name) + '</td><td class="' + (c.score > 0 ? 'mv-bias-bull' : (c.score < 0 ? 'mv-bias-bear' : '')) + '">' + (c.score >= 0 ? '+' : '') + c.score + '</td><td style="text-align:left">' + esc(c.why) + '</td></tr>'; }).join('') + '</tbody></table></div>';
       return h + '<div style="margin-top:10px">' + commentsHtml(d.comments) + '</div>';
     }
+    function basketTable(b) {
+      return '<div class="mv-lbl" style="margin:12px 0 3px">HEAVYWEIGHT BASKET (approx. weights, ' + n2(b.coverage, 0) + '% of the index) — index ' + (b.idxRet >= 0 ? '+' : '') + n2(b.idxRet, 2) + '% vs basket ' + (b.basketRet >= 0 ? '+' : '') + n2(b.basketRet, 2) + '% · gap ' + n2(b.gapBps, 1) + ' bps (z ' + n2(b.gapZ, 1) + ') · breadth ' + b.breadthW + '%</div>' +
+        '<div class="mv-tf-table-wrap"><table class="mv-tf-table"><thead><tr><th>Stock</th><th>Weight %</th><th>Return today %</th><th>Contribution %</th></tr></thead><tbody>' +
+        b.rows.map(function(r) { return '<tr><td>' + esc(r.sym) + '</td><td>' + n2(r.w, 1) + '</td><td class="' + (r.ret >= 0 ? 'mv-bias-bull' : 'mv-bias-bear') + '">' + (r.ret >= 0 ? '+' : '') + n2(r.ret, 2) + '</td><td>' + (r.contrib >= 0 ? '+' : '') + n2(r.contrib, 3) + '</td></tr>'; }).join('') + '</tbody></table></div>';
+    }
+    function renderMp(d) {
+      var col = d.label === 'HIGH' ? '#c0392b' : (d.label === 'MODERATE' ? '#b8651b' : '#1a7f4b');
+      var h = '<div class="mv-lbl" style="margin-bottom:6px">MANIPULATION-FOOTPRINT DETECTOR — ' + esc(d.tvSymbol) + '</div>' +
+        '<div style="font-size:22px;font-weight:700;color:' + col + '">' + esc(d.label) + ' footprint <span style="font-size:12px;font-weight:400;color:#5b5648">· ' + d.pct + '% of measurable evidence (' + d.score + '/' + d.maxScore + ' pts) · statistical pattern, not proof of intent</span></div>' +
+        '<div style="height:8px;background:#e6e1d6;border-radius:4px;margin:6px 0 10px;max-width:420px"><div style="height:8px;width:' + Math.min(100, d.pct) + '%;background:' + col + ';border-radius:4px"></div></div>' +
+        '<div class="mv-sum-row" style="margin:6px 0;grid-template-columns:repeat(auto-fit,minmax(105px,1fr))">' +
+        sbox('SESSION', d.latest.frac + '% · ' + esc(d.latest.phase)) + sbox('PRICE', n2(d.latest.price)) + sbox('VWAP', n2(d.latest.vwap)) + sbox('RETURN SO FAR', (d.latest.retPct >= 0 ? '+' : '') + n2(d.latest.retPct, 2) + '%') +
+        sbox('DAY RANGE', n2(d.latest.dayLow, 0) + ' – ' + n2(d.latest.dayHigh, 0)) + sbox('ONE-SIDED PUSH', d.latest.push ? 'YES' : 'no', d.latest.push ? 'short' : '') + sbox('FADE TRIGGER', d.latest.fadeLive ? 'LIVE' : 'not met', d.latest.fadeLive ? 'short' : '') + '</div>' +
+        '<div class="mv-lbl" style="margin:10px 0 2px">FADE PLAN (Entry / SL / TP) — use only when the footprint is MODERATE or HIGH</div>' + planCards(d.plans) +
+        '<div class="mv-lbl" style="margin:12px 0 3px">SCORE COMPONENTS</div><div class="mv-tf-table-wrap"><table class="mv-tf-table"><thead><tr><th>Evidence</th><th>Points</th><th>Why</th></tr></thead><tbody>' +
+        d.components.map(function(c) { return '<tr><td>' + esc(c.name) + '</td><td>' + n2(c.pts, 1) + ' / ' + c.max + '</td><td style="text-align:left">' + esc(c.why) + '</td></tr>'; }).join('') + '</tbody></table></div>' +
+        '<div class="mv-lbl" style="margin:12px 0 3px">LAST SESSIONS (15m bars: morning = first 40%, afternoon = last 40%)</div><div class="mv-tf-table-wrap"><table class="mv-tf-table"><thead><tr><th>Date</th><th>Morning %</th><th>Afternoon %</th><th>Morning vol share</th><th>Last-45m vol share</th><th>Spike-fades</th><th>Futures-led z</th><th>Pattern</th></tr></thead><tbody>' +
+        d.sessions.map(function(r) { return '<tr' + (r.reversal ? ' style="background:#fbeee9"' : '') + '><td>' + esc(r.date) + (r.complete ? '' : '*') + '</td><td>' + (r.mRet >= 0 ? '+' : '') + n2(r.mRet, 2) + '</td><td>' + (r.aRet >= 0 ? '+' : '') + n2(r.aRet, 2) + '</td><td>' + r.mVolShare + '%</td><td>' + r.lateVolShare + '%' + (r.mark ? ' ⚑' : '') + '</td><td>' + r.spikes + '</td><td>' + (r.futZ != null ? n2(r.futZ, 1) : '—') + '</td><td>' + esc(r.rev || '—') + '</td></tr>'; }).join('') + '</tbody></table></div>';
+      if (d.basket) h += basketTable(d.basket);
+      return h + '<div style="margin-top:10px">' + commentsHtml(d.comments) + '</div>';
+    }
+    function renderAr(d) {
+      var h = '<div class="mv-lbl" style="margin-bottom:6px">ARBITRAGE &amp; MARKET-MAKING ANALYSIS — ' + esc(d.tvSymbol) + '</div>' +
+        '<div class="mv-tf-table-wrap"><table class="mv-tf-table"><thead><tr><th>Module</th><th>Reading</th><th>Net edge (bps)</th><th>Actionable?</th></tr></thead><tbody>' +
+        d.summary.map(function(s) { return '<tr><td>' + esc(s.module) + '</td><td style="text-align:left">' + esc(s.signal) + '</td><td class="' + (s.edgeBps > 0 ? 'mv-bias-bull' : 'mv-bias-bear') + '">' + (s.edgeBps >= 0 ? '+' : '') + n2(s.edgeBps, 1) + '</td><td>' + (s.actionable ? 'Watch' : 'No') + '</td></tr>'; }).join('') + '</tbody></table></div>';
+      if (d.basis) {
+        var b = d.basis;
+        h += '<div class="mv-lbl" style="margin:12px 0 3px">SPOT-FUTURES BASIS — ' + esc(b.fut) + ' (assumed expiry ' + esc(b.expiry) + ', ' + b.daysToExpiry + ' days)</div><div class="mv-sum-row" style="margin:4px 0;grid-template-columns:repeat(auto-fit,minmax(105px,1fr))">' +
+          sbox('SPOT', n2(b.spot)) + sbox('FUTURES', n2(b.futPrice)) + sbox('BASIS', (b.basisPts >= 0 ? '+' : '') + n2(b.basisPts) + ' <span style="font-size:10px;color:#8a8474">' + n2(b.basisPct, 3) + '%</span>') + sbox('FAIR BASIS', n2(b.fairPts)) +
+          sbox('MISPRICING', (b.misBps >= 0 ? '+' : '') + n2(b.misBps, 1) + ' bps', b.misBps > 0 ? 'short' : 'buy') + sbox('IMPLIED CARRY', n2(b.carryAnnPct, 1) + '% p.a.') + sbox('DEVIATION z', (b.z >= 0 ? '+' : '') + n2(b.z, 1)) +
+          sbox('HALF-LIFE', b.halfLifeMin != null ? b.halfLifeMin + ' min' : '—') + sbox('NET AFTER COSTS', (b.netEdgeBps >= 0 ? '+' : '') + n2(b.netEdgeBps, 1) + ' bps', b.netEdgeBps > 0 ? 'buy' : '') + '</div>';
+      }
+      if (d.parity) {
+        var p = d.parity;
+        h += '<div class="mv-lbl" style="margin:12px 0 3px">PUT-CALL PARITY — ' + esc(p.expiry) + ' (' + p.dte + ' d) · implied forward ' + n2(p.impliedFwd) + ' vs fair ' + n2(p.fairFwd) + ' · ' + esc(p.source) + '</div><div class="mv-tf-table-wrap"><table class="mv-tf-table"><thead><tr><th>Strike</th><th>C − P (observed)</th><th>C − P (fair)</th><th>Deviation</th><th>Implied forward</th></tr></thead><tbody>' +
+          p.rows.map(function(r) { return '<tr' + (r.strike === p.best.strike ? ' style="font-weight:700;background:#f3f1ea"' : '') + '><td>' + n2(r.strike, 0) + '</td><td>' + n2(r.obs) + '</td><td>' + n2(r.fair) + '</td><td>' + (r.dev >= 0 ? '+' : '') + n2(r.dev) + '</td><td>' + n2(r.impFwd) + '</td></tr>'; }).join('') + '</tbody></table></div>';
+      }
+      if (d.basket) h += basketTable(d.basket);
+      if (d.mm) {
+        var m = d.mm;
+        h += '<div class="mv-lbl" style="margin:12px 0 3px">MARKET-MAKING SIMULATION (1m bars, estimated spread ' + n2(m.spreadBps, 1) + ' bps, fees ' + m.feeBps + ' bps/side) — quote ' + n2(m.bid) + ' / ' + n2(m.ask) + '</div><div class="mv-tf-table-wrap"><table class="mv-tf-table"><thead><tr><th>Half-spread (bps)</th><th>Fills</th><th>Fill rate</th><th>Total (bps)</th><th>Per fill (bps)</th><th>Max drawdown (bps)</th><th>Adverse move (bps)</th></tr></thead><tbody>' +
+          m.grid.map(function(g) { return '<tr' + (g.halfBps === m.bestHalfBps ? ' style="font-weight:700;background:#f3f1ea"' : '') + '><td>' + n2(g.halfBps, 1) + '</td><td>' + g.fills + '</td><td>' + g.fillRate + '%</td><td class="' + (g.totalBps > 0 ? 'mv-bias-bull' : 'mv-bias-bear') + '">' + (g.totalBps >= 0 ? '+' : '') + n2(g.totalBps, 1) + '</td><td>' + n2(g.perFillBps) + '</td><td>' + n2(g.ddBps, 1) + '</td><td>' + (g.advBps != null ? n2(g.advBps) : '—') + '</td></tr>'; }).join('') + '</tbody></table></div>';
+      }
+      h += '<div class="mv-lbl" style="margin:12px 0 2px">ENTRY / SL / TP BY STRATEGY</div>' + planCards(d.plans);
+      (d.notes || []).forEach(function(n) { h += '<div style="font-size:12px;color:#8a8474;margin:3px 0">ℹ ' + esc(n) + '</div>'; });
+      return h + '<div style="margin-top:10px">' + commentsHtml(d.comments) + '</div>';
+    }
     function runExtra(kind, btn) {
-      var out = document.getElementById({ quant: 'mvQuantOut', pred: 'mvPredOut', overall: 'mvOverallOut', algo: 'mvAlgoOut', sent: 'mvSentOut', flow: 'mvFlowOut', plan: 'mvPlanOut', bt: 'mvBtOut', sr: 'mvSrOut', rs: 'mvRsOut', mc: 'mvMcOut', vf: 'mvVfOut', se: 'mvSeOut', pa: 'mvPaOut', gp: 'mvGpOut', gs: 'mvGsOut', oc: 'mvOcOut', sc: 'mvScOut', hf: 'mvHfOut', ps: 'mvPsOut' }[kind]);
+      var out = document.getElementById({ quant: 'mvQuantOut', pred: 'mvPredOut', overall: 'mvOverallOut', algo: 'mvAlgoOut', sent: 'mvSentOut', flow: 'mvFlowOut', plan: 'mvPlanOut', bt: 'mvBtOut', sr: 'mvSrOut', rs: 'mvRsOut', mc: 'mvMcOut', vf: 'mvVfOut', se: 'mvSeOut', pa: 'mvPaOut', gp: 'mvGpOut', gs: 'mvGsOut', oc: 'mvOcOut', mp: 'mvMpOut', ar: 'mvArOut', sc: 'mvScOut', hf: 'mvHfOut', ps: 'mvPsOut' }[kind]);
       if (!curTv) { out.innerHTML = '<div class="mv-unavail">Run Analyse first.</div>'; return; }
-      out.innerHTML = '<div class="mv-unavail">' + ({ quant: 'Running quant analysis…', pred: 'Building predictions…', overall: 'Combining all analyses…', algo: 'Identifying the active algorithm…', sent: 'Reading sentiment (ratings, news, volatility)…', flow: 'Analysing order flow…', plan: 'Building the trade plan from every analysis…', bt: 'Replaying the plan over historical candles…', sr: 'Mapping support and resistance…', rs: 'Comparing with benchmarks…', mc: 'Simulating 3,000 price paths…', vf: 'Fitting the volatility model…', se: 'Computing seasonality…', pa: 'Scanning candlestick and chart patterns…', gp: 'Analysing gaps…', gs: 'Simulating delta-hedged straddles…', oc: 'Reading the option chain (OI, IV, max pain)…', sc: 'Scanning 5m scalp setups and backtesting them…', hf: 'Measuring micro-structure on 1-minute bars…', ps: 'Sizing the position…' }[kind]) + ' (fetches 5 timeframes, can take ~20s)</div>';
+      out.innerHTML = '<div class="mv-unavail">' + ({ quant: 'Running quant analysis…', pred: 'Building predictions…', overall: 'Combining all analyses…', algo: 'Identifying the active algorithm…', sent: 'Reading sentiment (ratings, news, volatility)…', flow: 'Analysing order flow…', plan: 'Building the trade plan from every analysis…', bt: 'Replaying the plan over historical candles…', sr: 'Mapping support and resistance…', rs: 'Comparing with benchmarks…', mc: 'Simulating 3,000 price paths…', vf: 'Fitting the volatility model…', se: 'Computing seasonality…', pa: 'Scanning candlestick and chart patterns…', gp: 'Analysing gaps…', gs: 'Simulating delta-hedged straddles…', oc: 'Reading the option chain (OI, IV, max pain)…', mp: 'Scanning sessions for pump-and-dump footprints…', ar: 'Measuring basis, parity, basket gaps and market-making edge…', sc: 'Scanning 5m scalp setups and backtesting them…', hf: 'Measuring micro-structure on 1-minute bars…', ps: 'Sizing the position…' }[kind]) + ' (fetches 5 timeframes, can take ~20s)</div>';
       if (kind === 'ps' && !(parseFloat(document.getElementById('mvPsCap').value) > 0)) { out.innerHTML = '<div class="mv-unavail">Enter your trading capital first.</div>'; return; }
       btn.disabled = true;
-      fetch('/api/dashboard/' + ({ quant: 'quant', pred: 'predict', overall: 'overall', algo: 'algo', sent: 'sentiment', flow: 'orderflow', plan: 'tradeplan', bt: 'backtest', sr: 'srmap', rs: 'relstrength', mc: 'mcone', vf: 'volforecast', se: 'seasonality', pa: 'patterns', gp: 'gaps', gs: 'gammascalp', oc: 'optionchain', sc: 'scalping', hf: 'hft', ps: 'possize' }[kind]) + '?tv=' + encodeURIComponent(curTv) +
+      fetch('/api/dashboard/' + ({ quant: 'quant', pred: 'predict', overall: 'overall', algo: 'algo', sent: 'sentiment', flow: 'orderflow', plan: 'tradeplan', bt: 'backtest', sr: 'srmap', rs: 'relstrength', mc: 'mcone', vf: 'volforecast', se: 'seasonality', pa: 'patterns', gp: 'gaps', gs: 'gammascalp', oc: 'optionchain', mp: 'manipulation', ar: 'arbitrage', sc: 'scalping', hf: 'hft', ps: 'possize' }[kind]) + '?tv=' + encodeURIComponent(curTv) +
         (kind === 'ps' ? psQuery() : '') + (kind === 'oc' ? '&exp=' + encodeURIComponent(document.getElementById('mvOcExp').value) : '') +
         ((kind === 'gs' && document.getElementById('mvGsIv') && document.getElementById('mvGsIv').value) ? '&iv=' + encodeURIComponent(document.getElementById('mvGsIv').value) : '') +
         ((kind === 'mc' && curPlan && curPlan.side) ? '&side=' + curPlan.side + '&entry=' + curPlan.entry + '&sl=' + curPlan.sl + '&tp1=' + curPlan.tp1 + '&tp2=' + curPlan.tp2 : ''))
         .then(function(r) { return r.json(); }).then(function(d) {
           btn.disabled = false;
           if (!d || !d.success) { out.innerHTML = '<div class="mv-unavail">' + esc((d && d.error) || 'Failed') + '</div>'; return; }
-          out.innerHTML = ({ quant: renderQuant, pred: renderPred, algo: renderAlgo, sent: renderSent, flow: renderFlow, plan: renderPlan, bt: renderBt, sr: renderSr, rs: renderRs, mc: renderMc, vf: renderVf, se: renderSe, pa: renderPa, gp: renderGp, gs: renderGs, oc: renderOc, sc: renderSc, hf: renderHf, ps: renderPs, overall: renderOverall }[kind])(d);
+          out.innerHTML = ({ quant: renderQuant, pred: renderPred, algo: renderAlgo, sent: renderSent, flow: renderFlow, plan: renderPlan, bt: renderBt, sr: renderSr, rs: renderRs, mc: renderMc, vf: renderVf, se: renderSe, pa: renderPa, gp: renderGp, gs: renderGs, oc: renderOc, mp: renderMp, ar: renderAr, sc: renderSc, hf: renderHf, ps: renderPs, overall: renderOverall }[kind])(d);
         }).catch(function() { btn.disabled = false; out.innerHTML = '<div class="mv-unavail">Network error.</div>'; });
     }
     var qBtn = document.getElementById('mvQuantBtn'), pBtn = document.getElementById('mvPredBtn');
@@ -27976,7 +28548,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     if (fBtn) fBtn.addEventListener('click', function() { runExtra('flow', fBtn); });
     var plBtn = document.getElementById('mvPlanBtn'), pdfBtn = document.getElementById('mvPdfBtn');
     if (plBtn) plBtn.addEventListener('click', function() { runExtra('plan', plBtn); });
-    [['mvBtBtn', 'bt'], ['mvSrBtn', 'sr'], ['mvRsBtn', 'rs'], ['mvMcBtn', 'mc'], ['mvVfBtn', 'vf'], ['mvSeBtn', 'se'], ['mvPaBtn', 'pa'], ['mvGpBtn', 'gp'], ['mvGsBtn', 'gs'], ['mvOcBtn', 'oc'], ['mvScBtn', 'sc'], ['mvHfBtn', 'hf'], ['mvPsBtn', 'ps']].forEach(function(x) {
+    [['mvBtBtn', 'bt'], ['mvSrBtn', 'sr'], ['mvRsBtn', 'rs'], ['mvMcBtn', 'mc'], ['mvVfBtn', 'vf'], ['mvSeBtn', 'se'], ['mvPaBtn', 'pa'], ['mvGpBtn', 'gp'], ['mvGsBtn', 'gs'], ['mvOcBtn', 'oc'], ['mvMpBtn', 'mp'], ['mvArBtn', 'ar'], ['mvScBtn', 'sc'], ['mvHfBtn', 'hf'], ['mvPsBtn', 'ps']].forEach(function(x) {
       var b = document.getElementById(x[0]);
       if (b) b.addEventListener('click', function() { runExtra(x[1], b); });
     });
