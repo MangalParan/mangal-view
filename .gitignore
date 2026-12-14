@@ -27,3 +27,7 @@ telegram_config.json
 *.pine
 # Nifty_MV_bot Telegram message log (viewable/downloadable from the panel)
 telegram.txt
+
+# Option-chain snapshots / IV history written by the Symbol tab sampler
+oi_history.json
+oi_history.json.tmp

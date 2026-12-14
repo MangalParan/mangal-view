@@ -6583,7 +6583,7 @@ def _dash_report_pdf(tv):
         f_mc = ex.submit(_dash_mcone, tv); f_vf = ex.submit(_dash_volforecast, tv); f_se = ex.submit(_dash_seasonality, tv)
         f_pa = ex.submit(_dash_patterns, tv); f_gp = ex.submit(_dash_gaps, tv)
         f_gs = ex.submit(_dash_gammascalp, tv)
-        f_sc = ex.submit(_dash_scalping, tv); f_hf = ex.submit(_dash_hft, tv); f_oc = ex.submit(_dash_optionchain, tv); f_mp = ex.submit(_dash_manip, tv); f_ar = ex.submit(_dash_arb, tv)
+        f_sc = ex.submit(_dash_scalping, tv); f_hf = ex.submit(_dash_hft, tv); f_oc = ex.submit(_dash_optionchain, tv); f_mp = ex.submit(_dash_manip, tv); f_ar = ex.submit(_dash_arb, tv); f_ev = ex.submit(_dash_events, tv); f_iv = ex.submit(_dash_ivsurf, tv)
         mcr = f_mc.result(); vfr = f_vf.result(); ser = f_se.result(); par = f_pa.result(); gpr = f_gp.result()
         try: gsr = f_gs.result()
         except Exception: gsr = None
@@ -6598,6 +6598,11 @@ def _dash_report_pdf(tv):
         except Exception: mpr = None
         try: arr = f_ar.result()
         except Exception: arr = None
+        try: evr = f_ev.result()
+        except Exception: evr = None
+        try: ivr_ = f_iv.result()
+        except Exception: ivr_ = None
+        if ivr_ and ivr_.get('error'): ivr_ = None
     if not any(out.values()):
         return None
     tp = _dash_tradeplan(tv, overall=ov, algo=al, sent=se, flow=fl)
@@ -6913,6 +6918,26 @@ def _dash_report_pdf(tv):
         pdf.mono('%-26s %-52s %8s' % ('Module', 'Reading', 'Edge bps'), ['%-26s %-52s %+8.1f' % (s_['module'][:26], s_['signal'][:52], s_['edgeBps']) for s_ in arr['summary']], 7)
         plan_rows(arr['plans'])
         for c in arr['comments']:
+            pdf.para(c['text'], 8.4, label=c['title'])
+
+    # 23) event calendar
+    if evr:
+        pdf.heading('23. Event calendar & event risk')
+        pdf.para('%s event risk (size multiplier %.2f). %s' % (evr['level'], evr['sizeMult'], evr['action']), 9.2, colr('BEAR' if evr['level'] in ('EXTREME', 'HIGH') else 'X'), bold=True)
+        pdf.mono('%-12s %-6s %-8s %s' % ('Date', 'In', 'Impact', 'Event'), ['%-12s %-6s %-8s %s' % (e['date'], ('%dd' % e['days']), e['impact'], e['name'][:70]) for e in evr['events'][:14]], 7)
+        if evr['plans']:
+            plan_rows(evr['plans'])
+        for c in evr['comments']:
+            pdf.para(c['text'], 8.4, label=c['title'])
+
+    # 24) IV surface
+    if ivr_:
+        pdf.heading('24. IV surface & event vol')
+        pdf.para('%s - term structure %s' % (ivr_['regime'], ivr_['shape'].lower()), 9.2, bold=True)
+        pdf.mono('%-12s %6s %9s %10s %9s %8s' % ('Expiry', 'Days', 'ATM IV%', 'Straddle', '1sig %', 'Skew'), ['%-12s %6.1f %9.1f %10s %9.2f %8s' % (t_['expiry'], t_['dte'], t_['atmIV'], ('%.2f' % t_['straddle']) if t_['straddle'] else '-', t_['movePct'], ('%+.1f' % t_['skew']) if t_['skew'] is not None else '-') for t_ in ivr_['terms']], 7)
+        for s_ in ivr_['structures']:
+            pdf.para('%s: entry %s, SL %s, TP1 %s, TP2 %s' % (s_['legs'], _pf(s_['entry']), _pf(s_['sl']), _pf(s_['tp1']), _pf(s_['tp2'])), 8.6, label=s_['name'])
+        for c in ivr_['comments']:
             pdf.para(c['text'], 8.4, label=c['title'])
 
     pdf.space(8)
@@ -9047,7 +9072,8 @@ def _oc_nse(base, which):
                      'ceChg': int(ce.get('changeinOpenInterest') or 0), 'peChg': int(pe.get('changeinOpenInterest') or 0),
                      'ceIV': float(ce.get('impliedVolatility') or 0), 'peIV': float(pe.get('impliedVolatility') or 0),
                      'ceLTP': float(ce.get('lastPrice') or 0), 'peLTP': float(pe.get('lastPrice') or 0),
-                     'ceVol': int(ce.get('totalTradedVolume') or 0), 'peVol': int(pe.get('totalTradedVolume') or 0)})
+                     'ceVol': int(ce.get('totalTradedVolume') or 0), 'peVol': int(pe.get('totalTradedVolume') or 0),
+                     'ceDLTP': float(ce.get('change') or 0), 'peDLTP': float(pe.get('change') or 0)})
     return {'spot': spot, 'expiries': exps, 'expiry': tgt, 'rows': rows, 'source': 'NSE option chain (live)', 'hasChg': True} if rows else None
 
 def _oc_kite(base, opt_exch, spot, which, api_key):
@@ -9075,8 +9101,9 @@ def _oc_kite(base, opt_exch, spot, which, api_key):
         q = quotes.get(i['exchange'] + ':' + i['symbol']) or {}
         ltp = float(q.get('last_price') or 0)
         t = i['type']
-        row = by.setdefault(i['strike'], {'strike': i['strike'], 'ceOI': 0, 'peOI': 0, 'ceChg': None, 'peChg': None, 'ceIV': 0.0, 'peIV': 0.0, 'ceLTP': 0.0, 'peLTP': 0.0, 'ceVol': 0, 'peVol': 0})
+        row = by.setdefault(i['strike'], {'strike': i['strike'], 'ceOI': 0, 'peOI': 0, 'ceChg': None, 'peChg': None, 'ceIV': 0.0, 'peIV': 0.0, 'ceLTP': 0.0, 'peLTP': 0.0, 'ceVol': 0, 'peVol': 0, 'ceDLTP': None, 'peDLTP': None})
         k = 'ce' if t == 'CE' else 'pe'
+        row[k + 'DLTP'] = float(q['net_change']) if q.get('net_change') is not None else None
         row[k + 'LTP'] = ltp; row[k + 'OI'] = int(q.get('oi') or 0); row[k + 'Vol'] = int(q.get('volume') or 0)
         iv = _bs_iv_from_price(ltp, spot, i['strike'], dte, t) if ltp > 0 else None
         row[k + 'IV'] = round(iv * 100, 2) if iv else 0.0
@@ -9115,7 +9142,7 @@ def _oc_load(tv, which=0):
     _OC_CACHE[key] = (_zd_time.time(), res)
     return res
 
-def _oc_analyse(tv, ch, d1, h1):
+def _oc_analyse(tv, ch, d1, h1, force_bias=None):
     spot, expiry, rows_all = ch['spot'], ch['expiry'], sorted(ch['rows'], key=lambda r: r['strike'])
     if len(rows_all) < 5 or spot <= 0:
         return {'error': 'The option chain has too few strikes to analyse.'}
@@ -9206,6 +9233,8 @@ def _oc_analyse(tv, ch, d1, h1):
     score = sum(c['score'] for c in comps) / max(1.0, len(comps) * 0.7)
     score = max(-1.0, min(1.0, score))
     bias = 'BULLISH' if score >= 0.2 else ('BEARISH' if score <= -0.2 else 'RANGE-BOUND')
+    if force_bias:
+        bias = force_bias
     # ---- underlying Entry / SL / TP from the OI walls ----
     def pick_wall(sg, mode):
         base_l = sup_list if sg > 0 else res_list
@@ -9887,6 +9916,580 @@ def dashboard_arbitrage():
         return jsonify({'success': False, 'error': 'Arbitrage analysis failed: ' + str(e)[:200]}), 500
     if not r:
         return jsonify({'success': False, 'error': 'No arbitrage / market-making data available for ' + tv + ' (needs NSE futures, an option chain or 1-minute candles).'}), 502
+    r.update({'success': True, 'tvSymbol': tv})
+    return jsonify(r)
+
+# --- Symbol tab: Event calendar, IV surface & event vol, OI build-up flow. ---
+_EV_RBI = ['2026-12-04', '2027-02-05']                                             # RBI MPC decision days (FY27 schedule published by the RBI)
+_EV_FOMC = ['2027-01-27', '2027-03-17', '2027-04-28', '2027-06-09', '2027-07-28', '2027-09-15', '2027-11-17']   # FOMC decision days (Fed's revised 2027 calendar)
+_EV_BUDGET = ['2027-02-01']                                                        # Union Budget (customary date; confirm when announced)
+_EV_BANKS = {'HDFCBANK', 'ICICIBANK', 'SBIN', 'AXISBANK', 'KOTAKBANK', 'INDUSINDBK', 'BANKBARODA', 'PNB', 'FEDERALBNK', 'AUBANK', 'IDFCFIRSTB', 'BANDHANBNK', 'BANKNIFTY', 'CNXFINANCE', 'FINNIFTY'}
+
+def _ev_class(tv):
+    ex, s = tv.split(':', 1)
+    s = s.upper()
+    if ex in ('NSE', 'BSE', 'NSEIX'):
+        if s in _EV_BANKS: return 'india_bank'
+        if any(s.startswith(r) for r in _PS_INDEX_ROOTS) or s in ('CNXFINANCE',): return 'india_index'
+        return 'india_stock'
+    if ex == 'MCX': return 'commodity'
+    if ex in ('NASDAQ', 'NYSE', 'AMEX'): return 'us_stock'
+    return 'global'
+
+def _tv_scan_fields(tv, cols):
+    try:
+        import urllib.request as _ur, json as _j
+        body = _j.dumps({'symbols': {'tickers': [tv], 'query': {'types': []}}, 'columns': cols}).encode('utf-8')
+        for scr in ([_tv_screener_for(tv)] + ['global']):
+            req = _ur.Request('https://scanner.tradingview.com/' + scr + '/scan', data=body, method='POST', headers={'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0'})
+            with _ur.urlopen(req, timeout=10) as resp:
+                rows = (_j.loads(resp.read().decode('utf-8')).get('data') or [])
+            if rows:
+                return dict(zip(cols, rows[0].get('d') or []))
+    except Exception:
+        pass
+    return {}
+
+def _ev_events(tv, days=60):
+    from datetime import timedelta as _td, date as _date, datetime as _dtm
+    today = _tg_now_ist().date()
+    end = today + _td(days=days)
+    cl = _ev_class(tv)
+    sym = tv.split(':', 1)[1].upper()
+    out = []
+    def add(d, name, kind, impact, note, src):
+        if isinstance(d, str):
+            d = _dtm.strptime(d, '%Y-%m-%d').date()
+        if today <= d <= end:
+            out.append({'date': d.isoformat(), 'days': (d - today).days, 'name': name, 'kind': kind, 'impact': impact, 'note': note, 'source': src, 'weekday': d.strftime('%a')})
+    # symbol-specific (TradingView scanner)
+    if cl in ('india_stock', 'india_bank', 'us_stock'):
+        m = _tv_scan_fields(tv, ['earnings_release_next_date', 'earnings_release_next_calendar_date', 'dividend_ex_date_upcoming'])
+        for k in ('earnings_release_next_date', 'earnings_release_next_calendar_date'):
+            v = m.get(k)
+            if v:
+                d = _dtm.utcfromtimestamp(v).date()
+                add(d, sym + ' earnings', 'earnings', 'HIGH', 'Quarterly results - the largest single-stock gap risk. Options IV is usually inflated into the print.', 'TradingView' + (' (estimated date)' if 'calendar' in k else ''))
+                break
+        v = m.get('dividend_ex_date_upcoming')
+        if v:
+            add(_dtm.utcfromtimestamp(v).date(), sym + ' ex-dividend', 'dividend', 'LOW', 'Price drops by about the dividend on the ex-date.', 'TradingView')
+    # central banks / macro
+    imp_rbi = {'india_bank': 'HIGH', 'india_index': 'HIGH', 'india_stock': 'MED', 'commodity': 'LOW', 'us_stock': 'LOW', 'global': 'LOW'}[cl]
+    imp_fed = {'india_bank': 'MED', 'india_index': 'MED', 'india_stock': 'LOW', 'commodity': 'HIGH', 'us_stock': 'HIGH', 'global': 'HIGH'}[cl]
+    for d in _EV_RBI: add(d, 'RBI monetary policy decision', 'macro', imp_rbi, 'Repo-rate decision and guidance; banks, NBFCs and rate-sensitives move most.', 'RBI schedule')
+    for d in _EV_FOMC: add(d, 'US Fed (FOMC) rate decision', 'macro', imp_fed, 'Announced ~23:30-00:00 IST; drives USD, gold, global risk appetite and next-day Indian gaps.', 'Federal Reserve calendar')
+    for d in _EV_BUDGET: add(d, 'Union Budget (expected)', 'macro', 'HIGH' if cl.startswith('india') or cl == 'commodity' else 'LOW', 'Customary 1 Feb date - confirm once announced; typically the biggest India event of the quarter.', 'Convention')
+    d = today.replace(day=1)
+    for _ in range(3):
+        nxt = (d.replace(day=28) + _td(days=4)).replace(day=1)
+        # India CPI on the 12th (next working day if weekend)
+        c = d.replace(day=12)
+        while c.weekday() >= 5: c += _td(days=1)
+        add(c, 'India CPI inflation (approx.)', 'macro', 'MED' if cl.startswith('india') else 'LOW', 'Released around 17:30 IST on the 12th; moves rate expectations.', 'Rule (approximate)')
+        # US non-farm payrolls: first Friday
+        f = d
+        while f.weekday() != 4: f += _td(days=1)
+        if f.month == 1 and f.day == 1: f += _td(days=7)       # New Year's Day - BLS publishes the following Friday
+        add(f, 'US non-farm payrolls (approx.)', 'macro', 'HIGH' if cl in ('commodity', 'us_stock', 'global') else 'MED' if cl.startswith('india') else 'LOW', 'Released 18:00 IST; a big mover for USD, gold and index futures.', 'Rule (approximate)')
+        d = nxt
+    # F&O expiries (rule-based)
+    if cl.startswith('india') or cl == 'commodity':
+        dd = today
+        while dd <= end:
+            if dd.weekday() == 1:
+                nxt_m = (dd + _td(days=7)).month != dd.month
+                is_idx = cl in ('india_index',) and sym.startswith('NIFTY') and not sym.startswith('NIFTYNXT')
+                if nxt_m:
+                    add(dd, 'Monthly F&O expiry', 'expiry', 'MED', 'Last-Tuesday expiry (rule; shifts on holidays). Pinning and gamma effects rise into the close.', 'Rule (approximate)')
+                elif is_idx:
+                    add(dd, 'Weekly NIFTY expiry', 'expiry', 'MED', 'Tuesday weekly expiry (rule; shifts on holidays).', 'Rule (approximate)')
+            dd += _td(days=1)
+    out.sort(key=lambda e: (e['date'], {'HIGH': 0, 'MED': 1, 'LOW': 2}[e['impact']]))
+    return out
+
+def _dash_events(tv, tp=None):
+    evs = _ev_events(tv)
+    cl = _ev_class(tv)
+    d1 = _dash_candles(tv, '1d')
+    p90 = None
+    if d1 and len(d1) > 60:
+        mv = sorted(abs(d1[i]['close'] / d1[i - 1]['close'] - 1) * 100 for i in range(1, len(d1)) if d1[i - 1]['close'] > 0)
+        p90 = _hf_pct(mv, 90); p50 = _hf_pct(mv, 50)
+    high = [e for e in evs if e['impact'] == 'HIGH']
+    nxt_high = high[0] if high else None
+    d_hi = nxt_high['days'] if nxt_high else None
+    if d_hi is None: level, mult, act = 'CLEAR', 1.0, 'No high-impact event in the next 60 days - normal sizing.'
+    elif d_hi <= 1: level, mult, act = 'EXTREME', 0.0, 'AVOID NEW POSITIONS: a high-impact event is %s. Hold only what you can afford to see gap.' % ('today' if d_hi == 0 else 'tomorrow')
+    elif d_hi <= 3: level, mult, act = 'HIGH', 0.5, 'REDUCE SIZE to half and plan to be flat (or hedged) before the event.'
+    elif d_hi <= 7: level, mult, act = 'ELEVATED', 0.75, 'Trade at 75% size; move stops to breakeven as the event approaches.'
+    else: level, mult, act = 'LOW', 1.0, 'The next high-impact event is %d days away - normal sizing, but diary it.' % d_hi
+    plan = None
+    if tp is None:
+        try:
+            tp = _dash_tradeplan(tv)
+        except Exception:
+            tp = None
+    if tp and tp.get('plan'):
+        pl = tp['plan']; side = tp['direction']
+        entry, sl = pl['entry'], pl['sl']
+        sd = abs(entry - sl) / entry * 100
+        exit_by = None
+        if nxt_high and d_hi is not None and d_hi <= 7:
+            from datetime import datetime as _dtm, timedelta as _td
+            exit_by = (_dtm.strptime(nxt_high['date'], '%Y-%m-%d') - _td(days=1)).strftime('%d %b %Y')
+        plan = {'side': side, 'label': 'Event-adjusted trade plan', 'active': mult > 0, 'kind': 'signal' if mult > 0 else 'conditional', 'entryType': pl.get('entryType', ''),
+                'entry': entry, 'sl': sl, 'tp1': pl['tp1'], 'tp2': pl['tp2'], 'risk': round(abs(entry - sl), 2), 'riskBps': round(sd * 100, 1), 'rr1': round(abs(pl['tp1'] - entry) / max(abs(entry - sl), 1e-9), 2), 'rr2': round(abs(pl['tp2'] - entry) / max(abs(entry - sl), 1e-9), 2),
+                'sizeMult': mult, 'exitBy': exit_by, 'stopVsEventMove': (round(sd / p90, 2) if p90 else None),
+                'trigger': '%s%s%s' % (act, (' Exit or hedge by close on %s.' % exit_by) if exit_by else '',
+                                       (' Your stop is %.1f%% away versus a 90th-percentile daily move of %.1f%% - %s.' % (sd, p90, 'an event gap can jump the stop, so real loss may exceed the plan' if sd < p90 else 'wide enough to survive a typical big day')) if p90 else '')}
+    C = []
+    nx = evs[:6]
+    C.append({'title': 'Event-risk verdict', 'text': '%s event risk for %s. %s%s' % (level, tv, act, (' Next high-impact: %s on %s (%s, in %d days).' % (nxt_high['name'], nxt_high['date'], nxt_high['weekday'], d_hi)) if nxt_high else '')})
+    C.append({'title': 'Coming up', 'text': '; '.join('%s %s - %s [%s]' % (e['date'][5:], e['weekday'], e['name'], e['impact']) for e in nx) or 'Nothing scheduled in the next 60 days from the sources used.'})
+    if p90:
+        C.append({'title': 'Typical big-day move', 'text': 'Over the available daily history the median absolute daily move is %.2f%% and the 90th percentile is %.2f%%. Treat the 90th percentile as the working estimate of an event-day move; stops tighter than that are exposed to gaps.' % (p50, p90)})
+    if cl in ('india_stock', 'india_bank', 'us_stock') and not any(e['kind'] == 'earnings' for e in evs):
+        C.append({'title': 'Earnings', 'text': 'No earnings date inside the next 60 days (or TradingView has none listed). Check the exchange filings for board-meeting intimations.'})
+    C.append({'title': 'How to use the calendar', 'text': 'HIGH events: avoid opening new directional positions in the final session before the print, favour defined-risk structures, and expect option IV to be bid up into the event and crushed after it (see IV surface & event vol). Expiry days: gamma and pinning dominate, so use the option-chain and OI-flow reads instead of trend signals.'})
+    C.append({'title': 'Data quality', 'text': 'Earnings and ex-dividend dates come from TradingView (some are estimates). RBI and FOMC dates come from the central banks\' published calendars; the Budget date is the customary 1 February. Expiry, India CPI and US payroll dates are rule-based approximations - exchange holidays and data-agency changes can move them, so verify before relying on them.'})
+    return {'level': level, 'sizeMult': mult, 'action': act, 'events': evs, 'nextHigh': nxt_high, 'p90': round(p90, 2) if p90 else None, 'plans': [plan] if plan else [], 'class': cl, 'comments': C}
+
+@app.route('/api/dashboard/events', methods=['GET'])
+@login_required
+def dashboard_events():
+    import re as _re
+    tv = (request.args.get('tv') or '').strip().upper()
+    if not _re.fullmatch(_DASH_TV_SYM_RE, tv):
+        return jsonify({'success': False, 'error': 'Run Analyse first'}), 400
+    try:
+        r = _dash_events(tv)
+    except Exception as e:
+        return jsonify({'success': False, 'error': 'Event calendar failed: ' + str(e)[:200]}), 500
+    r.update({'success': True, 'tvSymbol': tv})
+    return jsonify(r)
+
+# ---------------- persistent option-chain snapshots (for OI build-up and IV history) ----------------
+_OIH = {'snaps': {}, 'iv': {}}
+_OIH_LOCK = _threading.Lock()
+_OIH_WATCH = {}
+_OIH_STARTED = [False]
+
+def _oih_path():
+    p = _tg_cfg_path()
+    return os.path.join(os.path.dirname(p), 'oi_history.json')
+
+def _oih_load():
+    try:
+        import json as _j
+        with open(_oih_path(), 'r', encoding='utf-8') as fh:
+            d = _j.load(fh)
+        if isinstance(d, dict):
+            _OIH['snaps'] = d.get('snaps') or {}; _OIH['iv'] = d.get('iv') or {}
+    except Exception:
+        pass
+
+def _oih_save():
+    try:
+        import json as _j
+        tmp = _oih_path() + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as fh:
+            _j.dump(_OIH, fh)
+        os.replace(tmp, _oih_path())
+    except Exception:
+        pass
+
+def _oih_snapshot(tv, min_gap=120):
+    """Take (and store) one nearest-expiry chain snapshot. Returns the new snapshot or None."""
+    ch = _oc_load(tv, 0)
+    if not ch or ch.get('error'):
+        return None
+    now = _zd_time.time()
+    rows = sorted(ch['rows'], key=lambda r: r['strike'])
+    ai = min(range(len(rows)), key=lambda j: abs(rows[j]['strike'] - ch['spot']))
+    rows = rows[max(0, ai - _OC_WINDOW):ai + _OC_WINDOW + 1]
+    snap = {'t': now, 'spot': ch['spot'], 'expiry': ch['expiry'], 'rows': [[r['strike'], r['ceOI'], r['peOI'], r['ceLTP'], r['peLTP'], r['ceIV'], r['peIV']] for r in rows]}
+    with _OIH_LOCK:
+        lst = _OIH['snaps'].setdefault(tv, [])
+        if lst and (now - lst[-1]['t'] < min_gap) and lst[-1]['expiry'] == ch['expiry']:
+            return None
+        lst.append(snap)
+        cut = now - 3 * 86400
+        _OIH['snaps'][tv] = [s for s in lst if s['t'] >= cut][-400:]
+        ivs = [x for r in rows if abs(r['strike'] - ch['spot']) <= 1.5 * max(1, (rows[1]['strike'] - rows[0]['strike'])) for x in (r['ceIV'], r['peIV']) if x]
+        if ivs:
+            _OIH['iv'].setdefault(tv, {})[_tg_now_ist().strftime('%Y-%m-%d')] = round(sum(ivs) / len(ivs), 2)
+        _oih_save()
+    return snap
+
+def _oih_loop():
+    while True:
+        try:
+            _zd_time.sleep(60)
+            now = _tg_now_ist()
+            if now.weekday() >= 5 or not (555 <= now.hour * 60 + now.minute <= 935):
+                continue
+            for tv, ts in list(_OIH_WATCH.items()):
+                if _zd_time.time() - ts > 6 * 3600:
+                    continue
+                try:
+                    _oih_snapshot(tv, min_gap=270)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+def _oih_watch(tv):
+    _OIH_WATCH[tv] = _zd_time.time()
+    if not _OIH_STARTED[0]:
+        _OIH_STARTED[0] = True
+        _oih_load()
+        _threading.Thread(target=_oih_loop, daemon=True, name='oi-sampler').start()
+
+# ---------------- IV surface & event vol ----------------
+def _dash_ivsurf(tv):
+    base, _x = _oc_underlying(tv)
+    if not base:
+        return {'error': 'IV surface needs an NSE/BSE F&O symbol (index or F&O stock).'}
+    _oih_watch(tv)
+    terms = []; first_err = None
+    for k in range(4):
+        ch = _oc_load(tv, k)
+        if ch.get('error'):
+            first_err = first_err or ch['error']
+            break
+        if terms and ch['expiry'] == terms[-1]['ch']['expiry']:
+            break
+        terms.append({'ch': ch})
+    if not terms:
+        return {'error': first_err or 'No option chain available.'}
+    spot = terms[0]['ch']['spot']
+    d1 = _dash_candles(tv, '1d')
+    rv = None; rv_pct = None
+    if d1 and len(d1) > 40:
+        r_ = [math.log(d1[i]['close'] / d1[i - 1]['close']) for i in range(1, len(d1)) if d1[i - 1]['close'] > 0]
+        def rvw_slice(x):
+            m = sum(x) / len(x)
+            return (sum((a - m) ** 2 for a in x) / max(1, len(x) - 1)) ** 0.5 * 252 ** 0.5 * 100
+        rv = rvw_slice(r_[-20:])
+        hist = [rvw_slice(r_[i - 20:i]) for i in range(20, len(r_) + 1)]
+        rv_pct = round(sum(1 for h_ in hist if h_ <= rv) / len(hist) * 100) if hist else None
+        mv = sorted(abs(math.exp(x) - 1) * 100 for x in r_)
+        p90 = _hf_pct(mv, 90)
+    else:
+        p90 = None
+    tl = []
+    for t_ in terms:
+        ch = t_['ch']; dte = _oc_dte(ch['expiry'])
+        rows = sorted(ch['rows'], key=lambda r: r['strike'])
+        ai = min(range(len(rows)), key=lambda j: abs(rows[j]['strike'] - spot))
+        near = rows[max(0, ai - 1):ai + 2]
+        ivs = [x for r in near for x in (r['ceIV'], r['peIV']) if x and x > 0]
+        if not ivs:
+            continue
+        atm_iv = sum(ivs) / len(ivs)
+        atm = rows[ai]
+        stra = (atm['ceLTP'] + atm['peLTP']) if (atm['ceLTP'] > 0 and atm['peLTP'] > 0) else None
+        def iv_d(ot, target):
+            best = None
+            for r in rows:
+                iv = r['ceIV'] if ot == 'CE' else r['peIV']
+                if not iv: continue
+                dl = abs(_bs_delta(spot, r['strike'], iv, dte, ot))
+                if best is None or abs(dl - target) < best[0]: best = (abs(dl - target), iv)
+            return best[1] if best else None
+        p25, c25 = iv_d('PE', 0.25), iv_d('CE', 0.25)
+        grid = []
+        for m in (-3, -2, -1, 0, 1, 2, 3):
+            tgt = spot * (1 + m / 100.0)
+            r = min(rows, key=lambda r: abs(r['strike'] - tgt))
+            if abs(r['strike'] - tgt) / spot > 0.006:
+                grid.append(None); continue
+            iv = (r['peIV'] if m < 0 else (r['ceIV'] if m > 0 else atm_iv)) or None
+            grid.append(round(iv, 1) if iv else None)
+        tl.append({'expiry': ch['expiry'], 'dte': round(dte, 1), 'atmIV': round(atm_iv, 1), 'straddle': round(stra, 2) if stra else None, 'strike': atm['strike'],
+                   'skew': round(p25 - c25, 1) if (p25 and c25) else None, 'movePct': round(atm_iv * (dte / 365.0) ** 0.5, 2), 'grid': grid, 'rows': rows, 'step': min(rows[j + 1]['strike'] - rows[j]['strike'] for j in range(len(rows) - 1)),
+                   'lot': ch.get('lot')})
+    if not tl:
+        return {'error': 'The chain has no implied-volatility data (market closed or illiquid).'}
+    # forward vols between expiries
+    fwd = []
+    for a, b in zip(tl, tl[1:]):
+        Ta, Tb = a['dte'] / 365.0, b['dte'] / 365.0
+        v = (b['atmIV'] ** 2 * Tb - a['atmIV'] ** 2 * Ta) / (Tb - Ta) if Tb > Ta else None
+        fwd.append({'from': a['expiry'], 'to': b['expiry'], 'fwdIV': round(v ** 0.5, 1) if (v and v > 0) else None, 'days': round(b['dte'] - a['dte'], 1)})
+    # IV rank / percentile
+    ivr = None
+    front = next((t_ for t_ in tl if t_['dte'] >= 2), tl[0])
+    vals = sorted(_OIH['iv'].get(tv, {}).values())
+    if tv in _SENT_INDEX_BASE:
+        vx = _dash_candles('NSE:INDIAVIX', '1d')
+        if vx and len(vx) > 60:
+            cl_ = [c['close'] for c in vx[-250:]]; cur = cl_[-1]
+            ivr = {'src': 'India VIX, last %d sessions' % len(cl_), 'pct': round(sum(1 for x in cl_ if x <= cur) / len(cl_) * 100), 'rank': round((cur - min(cl_)) / max(max(cl_) - min(cl_), 1e-9) * 100), 'now': round(cur, 2), 'lo': round(min(cl_), 2), 'hi': round(max(cl_), 2)}
+    if ivr is None and len(vals) >= 15:
+        cur = _OIH['iv'][tv][sorted(_OIH['iv'][tv])[-1]]
+        ivr = {'src': 'stored daily ATM IV (%d days)' % len(vals), 'pct': round(sum(1 for x in vals if x <= cur) / len(vals) * 100), 'rank': round((cur - vals[0]) / max(vals[-1] - vals[0], 1e-9) * 100), 'now': cur, 'lo': vals[0], 'hi': vals[-1]}
+    # record today's IV for the future history
+    with _OIH_LOCK:
+        _OIH['iv'].setdefault(tv, {})[_tg_now_ist().strftime('%Y-%m-%d')] = front['atmIV']
+        _oih_save()
+    # events in the expiry windows
+    evs = [e for e in _ev_events(tv, 60) if e['impact'] in ('HIGH', 'MED') and e['kind'] in ('earnings', 'macro')]
+    base_iv = sorted([f_['fwdIV'] for f_ in fwd if f_['fwdIV']] or [front['atmIV']])[len(fwd) // 2 if fwd else 0]
+    base_iv = min(base_iv, front['atmIV']) if not fwd else base_iv
+    ev_rows = []
+    for e in evs:
+        d = e['days']
+        # interval containing the event
+        prev_d = 0.0; target = None
+        for i, t_ in enumerate(tl):
+            if d <= t_['dte']:
+                target = (i, prev_d, t_['dte']); break
+            prev_d = t_['dte']
+        if not target:
+            continue
+        i, d0, d1_ = target
+        if i == 0:
+            seg_iv = tl[0]['atmIV']; Tseg = tl[0]['dte'] / 365.0
+            alt = base_iv if fwd else (rv or seg_iv * 0.85)
+        else:
+            f_ = fwd[i - 1]['fwdIV']
+            if not f_: continue
+            seg_iv = f_; Tseg = (d1_ - d0) / 365.0
+            alt = sorted([x['fwdIV'] for x in fwd if x['fwdIV'] and x['to'] != fwd[i - 1]['to']] or [rv or seg_iv * 0.85])[0]
+        extra = seg_iv ** 2 - alt ** 2
+        if extra <= 0 or Tseg <= 0:
+            ev_rows.append({'date': e['date'], 'name': e['name'], 'impact': e['impact'], 'days': d, 'movePct': None, 'ratio': None, 'verdict': 'no event premium visible in the term structure', 'segIV': round(seg_iv, 1), 'baseIV': round(alt, 1)})
+            continue
+        mv = (extra * Tseg) ** 0.5
+        ratio = mv / p90 if p90 else None
+        ev_rows.append({'date': e['date'], 'name': e['name'], 'impact': e['impact'], 'days': d, 'movePct': round(mv, 2), 'ratio': round(ratio, 2) if ratio else None,
+                        'verdict': ('RICH vs a 90th-percentile day (%.2fx)' % ratio if ratio > 1.2 else ('CHEAP vs a 90th-percentile day (%.2fx)' % ratio if ratio < 0.8 else 'FAIR (%.2fx a 90th-percentile day)' % ratio)) if ratio else 'n/a', 'segIV': round(seg_iv, 1), 'baseIV': round(alt, 1)})
+    shape = 'INVERTED' if (len(tl) > 1 and tl[0]['atmIV'] - tl[-1]['atmIV'] > 1.0) else ('CONTANGO' if (len(tl) > 1 and tl[-1]['atmIV'] - tl[0]['atmIV'] > 1.0) else 'FLAT')
+    iv_rv = front['atmIV'] / rv if rv else None
+    # ---- regime & structures ----
+    rich_ev = any(r['ratio'] and r['ratio'] > 1.2 for r in ev_rows if r['days'] <= front['dte'] + 7)
+    cheap_ev = any(r['ratio'] and r['ratio'] < 0.8 for r in ev_rows if r['days'] <= front['dte'] + 7)
+    hi_iv = (ivr and ivr['pct'] >= 70) or (iv_rv and iv_rv > 1.3) or rich_ev
+    lo_iv = (ivr and ivr['pct'] <= 30) or (iv_rv and iv_rv < 0.85) or cheap_ev
+    regime = 'RICH - sell premium' if hi_iv and not lo_iv else ('CHEAP - buy premium' if lo_iv and not hi_iv else 'NO CLEAR VOL EDGE')
+    r2 = lambda v: round(v, 2)
+    structs = []
+    f_rows = {r['strike']: r for r in front['rows']}
+    lot = front.get('lot')
+    ak = front['strike']
+    fr = f_rows.get(ak)
+    if fr and fr['ceLTP'] > 0 and fr['peLTP'] > 0:
+        st = fr['ceLTP'] + fr['peLTP']
+        if regime.startswith('CHEAP'):
+            structs.append({'name': 'Long ATM straddle (%s)' % front['expiry'], 'legs': 'BUY %.0f CE @ %.2f + BUY %.0f PE @ %.2f' % (ak, fr['ceLTP'], ak, fr['peLTP']), 'entry': r2(st), 'sl': r2(st * 0.65), 'tp1': r2(st * 1.4), 'tp2': r2(st * 1.8),
+                            'maxLoss': r2(st * (lot or 1)), 'be': '%.2f / %.2f' % (ak - st, ak + st), 'why': 'Vol is cheap: IV below realised / below recent range or the event is under-priced. Exit on premium: stop at -35%, TP1 +40%, TP2 +80%; close before the last 2 days to avoid decay.'})
+        sig = front['atmIV'] / 100 * (front['dte'] / 365.0) ** 0.5 * spot
+        step = front['step']
+        if regime.startswith('RICH'):
+            ce_k = min([r['strike'] for r in front['rows'] if r['strike'] >= spot + sig and r['ceLTP'] > 0] or [None], key=lambda x: x if x else 1e18)
+            pe_k = max([r['strike'] for r in front['rows'] if r['strike'] <= spot - sig and r['peLTP'] > 0] or [None], key=lambda x: x if x else -1)
+            if ce_k and pe_k and (ce_k + 2 * step) in f_rows and (pe_k - 2 * step) in f_rows and f_rows[ce_k + 2 * step]['ceLTP'] > 0 and f_rows[pe_k - 2 * step]['peLTP'] > 0:
+                cr = f_rows[ce_k]['ceLTP'] - f_rows[ce_k + 2 * step]['ceLTP'] + f_rows[pe_k]['peLTP'] - f_rows[pe_k - 2 * step]['peLTP']
+                w = 2 * step
+                if cr > 0:
+                    structs.append({'name': 'Iron condor outside the 1-sigma range (%s)' % front['expiry'], 'legs': 'SELL %.0f CE / BUY %.0f CE / SELL %.0f PE / BUY %.0f PE' % (ce_k, ce_k + 2 * step, pe_k, pe_k - 2 * step),
+                                    'entry': r2(cr), 'sl': r2(cr * 2), 'tp1': r2(cr * 0.5), 'tp2': r2(cr * 0.25), 'maxLoss': r2((w - cr) * (lot or 1)), 'be': '%.2f / %.2f' % (pe_k - cr, ce_k + cr),
+                                    'why': 'Vol is rich: collect premium outside the market-implied 1-sigma range (%.0f - %.0f). Entry = credit; SL = buy back at 2x credit; TP1/TP2 = buy back at 50%% / 25%% of the credit.' % (spot - sig, spot + sig)})
+        ev_front = any(r['ratio'] and r['ratio'] > 1.2 and r['days'] <= front['dte'] for r in ev_rows)
+        if len(tl) > 1 and (shape == 'INVERTED' or ev_front):
+            back = tl[1]; br = {r['strike']: r for r in back['rows']}.get(ak)
+            if br and br['ceLTP'] > 0 and br['peLTP'] > 0:
+                db = (br['ceLTP'] + br['peLTP']) - st
+                if db > 0:
+                    structs.append({'name': 'Short-front / long-back straddle calendar', 'legs': 'SELL %s %.0f straddle @ %.2f, BUY %s %.0f straddle @ %.2f' % (front['expiry'], ak, st, back['expiry'], ak, br['ceLTP'] + br['peLTP']),
+                                    'entry': r2(db), 'sl': r2(db * 0.65), 'tp1': r2(db * 1.25), 'tp2': r2(db * 1.5), 'maxLoss': r2(db * (lot or 1)), 'be': 'near %.0f at the front expiry' % ak,
+                                    'why': 'Front IV is above back IV%s: the front straddle decays faster and its event premium collapses. Net debit = entry; SL = -35%% of the debit; TP1 +25%%, TP2 +50%%. Close both legs before the front expiry.' % (' (inverted term structure)' if shape == 'INVERTED' else ' (the event sits inside the front expiry)')})
+    # ---- commentary ----
+    C = []
+    C.append({'title': 'Volatility regime', 'text': '%s. Front ATM IV %.1f%% (%s, %.1f days)%s%s. Term structure is %s (%s).%s' % (
+        regime, front['atmIV'], front['expiry'], front['dte'], (' vs 20-day realised %.1f%% (ratio %.2f; realised is at the %d%% percentile of its own year)' % (rv, iv_rv, rv_pct)) if rv else '',
+        (' IV rank %d / percentile %d (%s)' % (ivr['rank'], ivr['pct'], ivr['src'])) if ivr else ' IV rank is not available yet (stored history is building)',
+        shape.lower(), ', '.join('%s %.1f%%' % (t_['expiry'][5:], t_['atmIV']) for t_ in tl), '' if not rich_ev else ' An upcoming event is priced rich.')})
+    C.append({'title': 'Term structure & forward vol', 'text': 'Forward IV between expiries: %s. %s' % (
+        '; '.join('%s -> %s: %.1f%%' % (f_['from'][5:], f_['to'][5:], f_['fwdIV']) for f_ in fwd if f_['fwdIV']) or 'n/a',
+        'An inverted curve means near-term fear (event or stress); a steep contango means calm now and uncertainty priced later.')})
+    if ev_rows:
+        C.append({'title': 'Event vol', 'text': ' | '.join('%s %s (%dd): %s%s' % (r['date'][5:], r['name'], r['days'], ('implied 1-sigma move %.2f%% - ' % r['movePct']) if r['movePct'] else '', r['verdict']) for r in ev_rows[:5]) + '. The implied move is the variance in the expiry window that exceeds the baseline forward vol, expressed as a 1-sigma percentage; the benchmark is the symbol\'s own 90th-percentile daily move.'})
+    else:
+        C.append({'title': 'Event vol', 'text': 'No scheduled event falls inside the listed expiries, so the term structure reflects ordinary risk premium.'})
+    sk = front['skew']
+    if sk is not None:
+        C.append({'title': 'Skew', 'text': 'Front 25-delta skew %+.1f pts: %s.' % (sk, 'puts are bid - the market is paying for downside protection' if sk > 2.5 else ('calls are bid - upside chasing' if sk < -1 else 'a balanced smile'))})
+    for s_ in structs:
+        C.append({'title': s_['name'], 'text': '%s. Entry %.2f, SL %.2f, TP1 %.2f, TP2 %.2f%s. %s' % (s_['legs'], s_['entry'], s_['sl'], s_['tp1'], s_['tp2'], (' (max loss %.0f per lot)' % s_['maxLoss']) if lot else '', s_['why'])})
+    if not structs:
+        C.append({'title': 'Trade idea', 'text': 'Volatility is neither clearly rich nor cheap, so there is no premium-selling or premium-buying edge. Use the directional option-chain plan instead.'})
+    C.append({'title': 'Method', 'text': 'ATM IV per expiry from the live chain (%s); forward vol = sqrt((IV2^2*T2 - IV1^2*T1)/(T2-T1)); event move = sqrt((segment IV^2 - baseline IV^2) x segment length); IV rank from India VIX for NIFTY-family indices, otherwise from stored daily ATM IV once 15 days exist. Black-Scholes based, educational, not financial advice.' % terms[0]['ch']['source']})
+    for t_ in tl:
+        t_.pop('rows', None)
+    return {'regime': regime, 'shape': shape, 'spot': r2(spot), 'terms': tl, 'forward': fwd, 'gridM': [-3, -2, -1, 0, 1, 2, 3], 'ivRank': ivr, 'rv': round(rv, 1) if rv else None, 'rvPct': rv_pct, 'ivRv': round(iv_rv, 2) if iv_rv else None,
+            'events': ev_rows, 'structures': structs, 'lot': lot, 'source': terms[0]['ch']['source'], 'comments': C}
+
+@app.route('/api/dashboard/ivsurface', methods=['GET'])
+@login_required
+def dashboard_ivsurface():
+    import re as _re
+    tv = (request.args.get('tv') or '').strip().upper()
+    if not _re.fullmatch(_DASH_TV_SYM_RE, tv):
+        return jsonify({'success': False, 'error': 'Run Analyse first'}), 400
+    try:
+        r = _dash_ivsurf(tv)
+    except Exception as e:
+        return jsonify({'success': False, 'error': 'IV surface analysis failed: ' + str(e)[:200]}), 500
+    if r.get('error'):
+        return jsonify({'success': False, 'error': r['error']}), 502
+    r.update({'success': True, 'tvSymbol': tv})
+    return jsonify(r)
+
+# ---------------- OI build-up flow ----------------
+def _flow_classify(d_oi, d_ltp, ltp, otype, thr_pct=1.0):
+    """Classic OI x price read for one option leg. Returns (label, direction, strength)."""
+    if not d_oi or d_ltp is None or ltp <= 0 or abs(d_ltp) < ltp * thr_pct / 100.0:
+        return None
+    up_p = d_ltp > 0; up_oi = d_oi > 0
+    if otype == 'CE':
+        lab, dr = {(True, False): ('call writing', -1), (True, True): ('call buying', 1), (False, True): ('call short covering', 1), (False, False): ('call long unwinding', -1)}[(up_oi, up_p)]
+    else:
+        lab, dr = {(True, False): ('put writing', 1), (True, True): ('put buying', -1), (False, True): ('put short covering', -1), (False, False): ('put long unwinding', 1)}[(up_oi, up_p)]
+    return lab, dr, abs(d_oi)
+
+def _dash_oiflow(tv):
+    base, _x = _oc_underlying(tv)
+    if not base:
+        return {'error': 'OI build-up needs an NSE/BSE F&O symbol (index or F&O stock).'}
+    _oih_watch(tv)
+    ch = _oc_load(tv, 0)
+    if ch.get('error'):
+        return ch
+    try:
+        _oih_snapshot(tv, min_gap=90)
+    except Exception:
+        pass
+    spot, expiry = ch['spot'], ch['expiry']
+    rows = sorted(ch['rows'], key=lambda r: r['strike'])
+    ai = min(range(len(rows)), key=lambda j: abs(rows[j]['strike'] - spot))
+    rows = rows[max(0, ai - _OC_WINDOW):ai + _OC_WINDOW + 1]
+    step = min(rows[j + 1]['strike'] - rows[j]['strike'] for j in range(len(rows) - 1))
+    zone = [r for r in rows if abs(r['strike'] - spot) <= 8 * step]
+    snaps = [s for s in (_OIH['snaps'].get(tv) or []) if s['expiry'] == expiry]
+    now = _zd_time.time(); today = _tg_now_ist().strftime('%Y-%m-%d')
+    def at_or_before(ts):
+        c = [s for s in snaps if s['t'] <= ts]
+        return c[-1] if c else None
+    def day_start():
+        c = [s for s in snaps if datetime.utcfromtimestamp(s['t'] + 19800).strftime('%Y-%m-%d') == today]
+        return c[0] if c else None
+    windows = []
+    def build(label, deltas, spot0, t0):
+        cats = {}; per = []
+        for k, (ce_d, pe_d, ce_dl, pe_dl, r) in deltas.items():
+            for ot, d_oi, d_ltp, ltp in (('CE', ce_d, ce_dl, r['ceLTP']), ('PE', pe_d, pe_dl, r['peLTP'])):
+                c = _flow_classify(d_oi, d_ltp, ltp, ot)
+                if c:
+                    cats[c[0]] = cats.get(c[0], 0) + c[2]
+                    per.append({'strike': r['strike'], 'type': ot, 'label': c[0], 'dir': c[1], 'dOI': int(d_oi), 'dLTP': round(d_ltp, 2)})
+        bull = sum(v for k, v in cats.items() if k in ('call buying', 'call short covering', 'put writing', 'put long unwinding'))
+        bear = sum(v for k, v in cats.items() if k in ('call writing', 'call long unwinding', 'put buying', 'put short covering'))
+        tot = bull + bear
+        score = (bull - bear) / tot if tot else 0.0
+        per.sort(key=lambda x: -abs(x['dOI']))
+        net_ce = sum(v[0] for v in deltas.values()); net_pe = sum(v[1] for v in deltas.values())
+        return {'label': label, 'since': t0, 'spot0': spot0, 'spotChgPct': round((spot / spot0 - 1) * 100, 2) if spot0 else None, 'cats': cats, 'score': round(score, 2), 'top': per[:8], 'netCE': int(net_ce), 'netPE': int(net_pe), 'bull': int(bull), 'bear': int(bear)}
+    # (a) vs previous close from the NSE feed (OI change and price change are in the chain)
+    if ch.get('hasChg'):
+        dl = {r['strike']: (r['ceChg'] or 0, r['peChg'] or 0, r.get('ceDLTP'), r.get('peDLTP'), r) for r in zone}
+        windows.append(build('Since previous close (NSE feed)', dl, None, None))
+    # (b) from stored snapshots
+    def from_snap(s0, label):
+        m0 = {x[0]: x for x in s0['rows']}
+        dl = {}
+        for r in zone:
+            x = m0.get(r['strike'])
+            if x:
+                dl[r['strike']] = (r['ceOI'] - x[1], r['peOI'] - x[2], r['ceLTP'] - x[3], r['peLTP'] - x[4], r)
+        return build(label, dl, s0['spot'], s0['t']) if dl else None
+    ds = day_start()
+    if ds and now - ds['t'] > 240:
+        w = from_snap(ds, 'Since first snapshot today'); w and windows.append(w)
+    s30 = at_or_before(now - 1800)
+    if s30 and (not ds or s30['t'] != ds['t']):
+        w = from_snap(s30, 'Last ~30 minutes'); w and windows.append(w)
+    # wall shift
+    call_wall = max(zone, key=lambda r: r['ceOI']); put_wall = max(zone, key=lambda r: r['peOI'])
+    shift = None
+    base_s = ds or (snaps[0] if snaps else None)
+    if base_s and now - base_s['t'] > 240:
+        m0 = [x for x in base_s['rows'] if abs(x[0] - spot) <= 8 * step]
+        if m0:
+            cw0 = max(m0, key=lambda x: x[1])[0]; pw0 = max(m0, key=lambda x: x[2])[0]
+            tot_ce0 = sum(x[1] for x in m0); tot_pe0 = sum(x[2] for x in m0)
+            shift = {'callWall0': cw0, 'putWall0': pw0, 'pcr0': round(tot_pe0 / tot_ce0, 2) if tot_ce0 else None}
+    tot_ce = sum(r['ceOI'] for r in zone); tot_pe = sum(r['peOI'] for r in zone)
+    pcr = tot_pe / tot_ce if tot_ce else None
+    # overall flow score: prefer the most recent intraday window, else the day-level NSE one
+    primary = None
+    for w in windows:
+        if w['label'].startswith('Last'): primary = w
+    primary = primary or (next((w for w in windows if w['label'].startswith('Since first')), None)) or (windows[0] if windows else None)
+    score = primary['score'] if primary else 0.0
+    wall_pts = 0.0
+    if shift:
+        wall_pts += 0.3 * ((1 if call_wall['strike'] > shift['callWall0'] else (-1 if call_wall['strike'] < shift['callWall0'] else 0)) + (1 if put_wall['strike'] > shift['putWall0'] else (-1 if put_wall['strike'] < shift['putWall0'] else 0)))
+    total = max(-1.0, min(1.0, score + wall_pts))
+    bias = 'BULLISH' if total >= 0.25 else ('BEARISH' if total <= -0.25 else 'RANGE-BOUND')
+    if not primary: bias = 'RANGE-BOUND'
+    d1 = _dash_candles(tv, '1d'); h1 = _dash_candles(tv, '1h')
+    oc = _oc_analyse(tv, ch, d1, h1, force_bias=bias)
+    if oc.get('error'):
+        return oc
+    div = None
+    if primary and primary['spotChgPct'] is not None:
+        if primary['spotChgPct'] > 0.15 and total <= -0.25: div = 'Price is rising but option flow is bearish - a possible bull trap / exhaustion.'
+        elif primary['spotChgPct'] < -0.15 and total >= 0.25: div = 'Price is falling but option flow is bullish - a possible bear trap / absorption.'
+    C = []
+    if not primary:
+        C.append({'title': 'Flow status', 'text': 'First snapshot recorded just now. OI build-up needs a second reading: the sampler will take one every ~5 minutes during market hours while you keep this symbol open (stored in %s), so check back shortly. The structure below is the current positioning only.' % os.path.basename(_oih_path())})
+    else:
+        win_txt = 'Window: ' + primary['label'] + (('; spot %+.2f%% since then' % primary['spotChgPct']) if primary['spotChgPct'] is not None else '') + '.' + ((' ' + div) if div else '')
+        C.append({'title': 'Flow verdict', 'text': '%s (flow score %+.2f%s). %s' % (bias, total, (', wall shift %+.1f' % wall_pts) if shift else '', win_txt)})
+        for w in windows:
+            C.append({'title': w['label'], 'text': 'Bullish flow %s contracts (%s), bearish flow %s (%s); net call OI %+d, net put OI %+d; flow score %+.2f. Largest moves: %s.' % (
+                format(w['bull'], ','), ', '.join('%s %s' % (k, format(v, ',')) for k, v in sorted(w['cats'].items(), key=lambda kv: -kv[1]) if k in ('call buying', 'call short covering', 'put writing', 'put long unwinding')) or 'none',
+                format(w['bear'], ','), ', '.join('%s %s' % (k, format(v, ',')) for k, v in sorted(w['cats'].items(), key=lambda kv: -kv[1]) if k in ('call writing', 'call long unwinding', 'put buying', 'put short covering')) or 'none',
+                w['netCE'], w['netPE'], w['score'], '; '.join('%.0f %s %s (%+d OI, %+.1f price)' % (x['strike'], x['type'], x['label'], x['dOI'], x['dLTP']) for x in w['top'][:4]) or 'n/a')})
+    if shift:
+        C.append({'title': 'OI walls', 'text': 'Call wall now %.0f (was %.0f), put wall now %.0f (was %.0f); PCR %s (was %s). %s' % (
+            call_wall['strike'], shift['callWall0'], put_wall['strike'], shift['putWall0'], ('%.2f' % pcr) if pcr else 'n/a', shift['pcr0'],
+            'Resistance moving up and support moving up is a bullish migration; both moving down is bearish; a widening gap means a looser range.')})
+    else:
+        C.append({'title': 'OI walls', 'text': 'Call wall %.0f (%s OI), put wall %.0f (%s OI), PCR %s.' % (call_wall['strike'], format(call_wall['ceOI'], ','), put_wall['strike'], format(put_wall['peOI'], ','), ('%.2f' % pcr) if pcr else 'n/a')})
+    C.append({'title': 'How to read it', 'text': 'Per option leg, OI up with price down = writing (sellers confident); OI up with price up = buying; OI down with price up = short covering; OI down with price down = long unwinding. Call writing and put buying are bearish; put writing and call buying are bullish. Flow within +/-8 strikes of spot is what counts.'})
+    C.extend([c for c in oc['comments'] if c['title'].startswith(('Underlying trade', 'Option buying', 'Bull put', 'Bear call', 'Iron condor'))])
+    C.append({'title': 'Method', 'text': 'Per-strike OI and premium changes versus a baseline (previous close from the NSE feed, or the first / 30-minute-old stored snapshot), classified into writing / buying / covering / unwinding, summed into a flow score within +/-8 strikes of spot, plus the migration of the OI walls. Entry / SL / TP come from the option-chain model with this flow bias applied. Educational model, not financial advice.'})
+    zt = [{'strike': r['strike'], 'ceOI': r['ceOI'], 'peOI': r['peOI'], 'atm': abs(r['strike'] - spot) <= step / 2 + 1e-9} for r in zone]
+    return {'bias': bias, 'score': round(total, 2), 'flowScore': score, 'status': 'ready' if primary else 'collecting', 'windows': windows, 'snapshots': len(snaps), 'spot': round(spot, 2), 'expiry': expiry, 'pcr': round(pcr, 2) if pcr else None,
+            'callWall': call_wall['strike'], 'putWall': put_wall['strike'], 'shift': shift, 'divergence': div, 'zone': zt, 'plans': oc['plans'], 'optionTrade': oc['optionTrade'], 'structures': oc['structures'], 'source': ch['source'], 'comments': C}
+
+@app.route('/api/dashboard/oiflow', methods=['GET'])
+@login_required
+def dashboard_oiflow():
+    import re as _re
+    tv = (request.args.get('tv') or '').strip().upper()
+    if not _re.fullmatch(_DASH_TV_SYM_RE, tv):
+        return jsonify({'success': False, 'error': 'Run Analyse first'}), 400
+    try:
+        r = _dash_oiflow(tv)
+    except Exception as e:
+        return jsonify({'success': False, 'error': 'OI flow analysis failed: ' + str(e)[:200]}), 500
+    if r.get('error'):
+        return jsonify({'success': False, 'error': r['error']}), 502
     r.update({'success': True, 'tvSymbol': tv})
     return jsonify(r)
 
@@ -27632,6 +28235,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
               <select id="mvOcExp" title="Which expiry to analyse" style="padding:6px 8px;border:1px solid #e6e1d6;border-radius:8px;font-size:12px"><option value="0">Nearest expiry</option><option value="1">Next expiry</option></select></span>
             <button class="mv-analyse-btn" id="mvMpBtn" type="button">Manipulation detector</button>
             <button class="mv-analyse-btn" id="mvArBtn" type="button">Arbitrage &amp; market making</button>
+            <button class="mv-analyse-btn" id="mvEvBtn" type="button">Event calendar</button>
+            <button class="mv-analyse-btn" id="mvIvBtn" type="button">IV surface &amp; event vol</button>
+            <button class="mv-analyse-btn" id="mvOfBtn" type="button">OI build-up flow</button>
             <button class="mv-analyse-btn" id="mvScBtn" type="button">Scalping</button>
             <button class="mv-analyse-btn" id="mvHfBtn" type="button">High frequency analysis</button>
             <span style="display:inline-flex;gap:4px;align-items:center;flex-wrap:wrap"><button class="mv-analyse-btn" id="mvPsBtn" type="button">Position size</button>
@@ -27661,6 +28267,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <div id="mvOcOut" style="margin-top:12px"></div>
           <div id="mvMpOut" style="margin-top:12px"></div>
           <div id="mvArOut" style="margin-top:12px"></div>
+          <div id="mvEvOut" style="margin-top:12px"></div>
+          <div id="mvIvOut" style="margin-top:12px"></div>
+          <div id="mvOfOut" style="margin-top:12px"></div>
           <div id="mvScOut" style="margin-top:12px"></div>
           <div id="mvHfOut" style="margin-top:12px"></div>
           <div id="mvPsOut" style="margin-top:12px"></div>
@@ -27908,7 +28517,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       body.innerHTML = '<div class="mv-unavail">Analysing…</div>';
       if (free) {
         curTv = null; curPlan = null;
-        ['mvSymbolActions', 'mvQuantOut', 'mvPredOut', 'mvOverallOut', 'mvAlgoOut', 'mvSentOut', 'mvFlowOut', 'mvPlanOut', 'mvBtOut', 'mvSrOut', 'mvRsOut', 'mvMcOut', 'mvVfOut', 'mvSeOut', 'mvPaOut', 'mvGpOut', 'mvGsOut', 'mvOcOut', 'mvMpOut', 'mvArOut', 'mvScOut', 'mvHfOut', 'mvPsOut', 'mvPdfMsg'].forEach(function(id) { var e = document.getElementById(id); if (e) { e.style.display = id === 'mvSymbolActions' ? 'none' : ''; if (id !== 'mvSymbolActions') e.innerHTML = ''; } });
+        ['mvSymbolActions', 'mvQuantOut', 'mvPredOut', 'mvOverallOut', 'mvAlgoOut', 'mvSentOut', 'mvFlowOut', 'mvPlanOut', 'mvBtOut', 'mvSrOut', 'mvRsOut', 'mvMcOut', 'mvVfOut', 'mvSeOut', 'mvPaOut', 'mvGpOut', 'mvGsOut', 'mvOcOut', 'mvEvOut', 'mvIvOut', 'mvOfOut', 'mvMpOut', 'mvArOut', 'mvScOut', 'mvHfOut', 'mvPsOut', 'mvPdfMsg'].forEach(function(id) { var e = document.getElementById(id); if (e) { e.style.display = id === 'mvSymbolActions' ? 'none' : ''; if (id !== 'mvSymbolActions') e.innerHTML = ''; } });
       }
       resultCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       if (btn) btn.disabled = true;
@@ -28520,20 +29129,78 @@ HTML_PAGE = r"""<!DOCTYPE html>
       (d.notes || []).forEach(function(n) { h += '<div style="font-size:12px;color:#8a8474;margin:3px 0">ℹ ' + esc(n) + '</div>'; });
       return h + '<div style="margin-top:10px">' + commentsHtml(d.comments) + '</div>';
     }
+    function optCards(d) {
+      var h = '';
+      if (d.optionTrade) {
+        var o = d.optionTrade;
+        h += '<div class="mv-lbl" style="margin:12px 0 2px">OPTION BUYING PLAN — BUY ' + n2(o.strike, 0) + ' ' + o.type + ' (delta ' + (o.delta >= 0 ? '+' : '') + o.delta + ') · premium levels</div>' +
+          '<div class="mv-sum-row" style="margin:4px 0;grid-template-columns:repeat(auto-fit,minmax(105px,1fr))">' + sbox('ENTRY (premium)', n2(o.entry)) + sbox('STOP LOSS', n2(o.sl), 'short') + sbox('TP1', n2(o.tp1), 'buy') + sbox('TP2', n2(o.tp2), 'buy') + sbox('COST / LOT', o.costPerLot != null ? n2(o.costPerLot, 0) : '—') + '</div>';
+      }
+      (d.structures || []).forEach(function(s) {
+        h += '<div class="mv-lbl" style="margin:12px 0 2px">' + esc(s.name).toUpperCase() + ' — ' + esc(s.legs) + '</div>' +
+          '<div class="mv-sum-row" style="margin:4px 0;grid-template-columns:repeat(auto-fit,minmax(105px,1fr))">' + sbox('ENTRY', n2(s.entry)) + sbox('STOP LOSS', n2(s.sl), 'short') + sbox('TP1', n2(s.tp1), 'buy') + sbox('TP2', n2(s.tp2), 'buy') +
+          (s.maxLoss != null ? sbox('MAX LOSS / LOT', n2(s.maxLoss, 0), 'short') : '') + (s.be != null && s.be !== '' ? sbox('BREAK-EVEN', esc(String(s.be))) : '') + '</div>' + (s.why ? '<div style="font-size:11.5px;color:#5b5648;margin-bottom:6px">' + esc(s.why) + '</div>' : '');
+      });
+      return h;
+    }
+    function renderEv(d) {
+      var col = { EXTREME: '#c0392b', HIGH: '#c0392b', ELEVATED: '#b8651b', LOW: '#1a7f4b', CLEAR: '#1a7f4b' }[d.level] || '#8a8474';
+      var ic = { HIGH: 'mv-bias-bear', MED: '', LOW: '' };
+      var h = '<div class="mv-lbl" style="margin-bottom:6px">EVENT CALENDAR — ' + esc(d.tvSymbol) + '</div>' +
+        '<div style="font-size:21px;font-weight:700;color:' + col + '">' + esc(d.level) + ' event risk <span style="font-size:12px;font-weight:400;color:#5b5648">· size multiplier ' + n2(d.sizeMult, 2) + '×' + (d.p90 != null ? ' · 90th-percentile daily move ' + d.p90 + '%' : '') + '</span></div>' +
+        '<div style="font-size:13px;margin:4px 0 8px">' + esc(d.action) + '</div>' +
+        '<div class="mv-tf-table-wrap"><table class="mv-tf-table"><thead><tr><th>Date</th><th>In</th><th>Impact</th><th>Event</th><th>Source</th></tr></thead><tbody>' +
+        (d.events.length ? d.events.map(function(e) { return '<tr><td>' + esc(e.date) + ' ' + esc(e.weekday) + '</td><td>' + (e.days === 0 ? 'today' : e.days + ' d') + '</td><td class="' + (ic[e.impact] || '') + '"><b>' + esc(e.impact) + '</b></td><td style="text-align:left" title="' + esc(e.note) + '">' + esc(e.name) + '</td><td style="text-align:left;color:#8a8474">' + esc(e.source) + '</td></tr>'; }).join('') : '<tr><td colspan="5">Nothing scheduled.</td></tr>') + '</tbody></table></div>';
+      if (d.plans && d.plans.length) h += '<div class="mv-lbl" style="margin:12px 0 2px">TRADE PLAN ADJUSTED FOR EVENT RISK (Entry / SL / TP)</div>' + planCards(d.plans);
+      return h + '<div style="margin-top:10px">' + commentsHtml(d.comments) + '</div>';
+    }
+    function renderIv(d) {
+      var col = d.regime.indexOf('RICH') === 0 ? '#c0392b' : (d.regime.indexOf('CHEAP') === 0 ? '#1a7f4b' : '#8a8474');
+      var r = d.ivRank;
+      var h = '<div class="mv-lbl" style="margin-bottom:6px">IV SURFACE &amp; EVENT VOL — ' + esc(d.tvSymbol) + ' <span style="color:#8a8474;font-weight:400">(' + esc(d.source) + ')</span></div>' +
+        '<div style="font-size:20px;font-weight:700;color:' + col + '">' + esc(d.regime) + ' <span style="font-size:12px;font-weight:400;color:#5b5648">· term structure ' + esc(d.shape.toLowerCase()) + '</span></div>' +
+        '<div class="mv-sum-row" style="margin:8px 0;grid-template-columns:repeat(auto-fit,minmax(105px,1fr))">' + sbox('SPOT', n2(d.spot)) + sbox('IV / REALISED', d.ivRv != null ? n2(d.ivRv, 2) + '×' : '—') + sbox('REALISED (20d)', d.rv != null ? d.rv + '%' : '—') +
+        sbox('REALISED PCTILE', d.rvPct != null ? d.rvPct + '%' : '—') + sbox('IV RANK', r ? r.rank : 'building') + sbox('IV PERCENTILE', r ? r.pct + '%' : '—') + '</div>' +
+        '<div class="mv-lbl" style="margin:10px 0 3px">TERM STRUCTURE</div><div class="mv-tf-table-wrap"><table class="mv-tf-table"><thead><tr><th>Expiry</th><th>Days</th><th>ATM IV %</th><th>ATM straddle</th><th>1σ move %</th><th>25Δ skew</th></tr></thead><tbody>' +
+        d.terms.map(function(t) { return '<tr><td>' + esc(t.expiry) + '</td><td>' + t.dte + '</td><td><b>' + t.atmIV + '</b></td><td>' + (t.straddle != null ? n2(t.straddle) : '—') + '</td><td>' + t.movePct + '</td><td>' + (t.skew != null ? (t.skew >= 0 ? '+' : '') + t.skew : '—') + '</td></tr>'; }).join('') + '</tbody></table></div>' +
+        '<div class="mv-lbl" style="margin:10px 0 3px">IV SURFACE (OTM IV % by moneyness)</div><div class="mv-tf-table-wrap"><table class="mv-tf-table"><thead><tr><th>Expiry</th>' + d.gridM.map(function(m) { return '<th>' + (m > 0 ? '+' : '') + m + '%</th>'; }).join('') + '</tr></thead><tbody>' +
+        d.terms.map(function(t) { return '<tr><td>' + esc(t.expiry) + '</td>' + t.grid.map(function(v) { return '<td>' + (v != null ? v : '—') + '</td>'; }).join('') + '</tr>'; }).join('') + '</tbody></table></div>';
+      if (d.forward && d.forward.length) h += '<div class="mv-lbl" style="margin:10px 0 3px">FORWARD VOLATILITY BETWEEN EXPIRIES</div><div class="mv-tf-table-wrap"><table class="mv-tf-table"><thead><tr><th>From</th><th>To</th><th>Days</th><th>Forward IV %</th></tr></thead><tbody>' +
+        d.forward.map(function(f) { return '<tr><td>' + esc(f.from) + '</td><td>' + esc(f.to) + '</td><td>' + f.days + '</td><td><b>' + (f.fwdIV != null ? f.fwdIV : '—') + '</b></td></tr>'; }).join('') + '</tbody></table></div>';
+      if (d.events && d.events.length) h += '<div class="mv-lbl" style="margin:10px 0 3px">EVENT VOL — implied 1σ move vs the symbol\'s 90th-percentile day</div><div class="mv-tf-table-wrap"><table class="mv-tf-table"><thead><tr><th>Date</th><th>Event</th><th>Days</th><th>Implied move %</th><th>Verdict</th></tr></thead><tbody>' +
+        d.events.map(function(e) { return '<tr><td>' + esc(e.date) + '</td><td style="text-align:left">' + esc(e.name) + '</td><td>' + e.days + '</td><td>' + (e.movePct != null ? e.movePct : '—') + '</td><td style="text-align:left" class="' + (e.ratio > 1.2 ? 'mv-bias-bear' : (e.ratio != null && e.ratio < 0.8 ? 'mv-bias-bull' : '')) + '">' + esc(e.verdict) + '</td></tr>'; }).join('') + '</tbody></table></div>';
+      h += optCards({ structures: d.structures });
+      return h + '<div style="margin-top:10px">' + commentsHtml(d.comments) + '</div>';
+    }
+    function renderOf(d) {
+      var col = d.bias === 'BULLISH' ? '#1a7f4b' : (d.bias === 'BEARISH' ? '#c0392b' : '#8a8474');
+      var h = '<div class="mv-lbl" style="margin-bottom:6px">OI BUILD-UP FLOW — ' + esc(d.tvSymbol) + ' <span style="color:#8a8474;font-weight:400">(' + esc(d.source) + ' · expiry ' + esc(d.expiry) + ' · ' + d.snapshots + ' stored snapshots)</span></div>' +
+        '<div style="font-size:21px;font-weight:700;color:' + col + '">' + esc(d.bias) + ' <span style="font-size:12px;font-weight:400;color:#5b5648">· flow score ' + (d.score >= 0 ? '+' : '') + n2(d.score, 2) + (d.status === 'collecting' ? ' · collecting history — check back in ~5 minutes' : '') + '</span></div>' +
+        (d.divergence ? '<div style="font-size:12.5px;color:#b8651b;margin:3px 0">⚠ ' + esc(d.divergence) + '</div>' : '') +
+        '<div class="mv-sum-row" style="margin:8px 0;grid-template-columns:repeat(auto-fit,minmax(105px,1fr))">' + sbox('SPOT', n2(d.spot)) + sbox('CALL WALL', n2(d.callWall, 0) + (d.shift ? ' <span style="font-size:10px;color:#8a8474">was ' + n2(d.shift.callWall0, 0) + '</span>' : ''), 'short') +
+        sbox('PUT WALL', n2(d.putWall, 0) + (d.shift ? ' <span style="font-size:10px;color:#8a8474">was ' + n2(d.shift.putWall0, 0) + '</span>' : ''), 'buy') + sbox('PCR (OI)', d.pcr != null ? n2(d.pcr, 2) : '—') + '</div>';
+      if (d.windows.length) {
+        h += '<div class="mv-lbl" style="margin:10px 0 3px">FLOW BY WINDOW (strikes within ±8 of spot)</div><div class="mv-tf-table-wrap"><table class="mv-tf-table"><thead><tr><th>Window</th><th>Spot move</th><th>Bullish flow</th><th>Bearish flow</th><th>Score</th><th>Biggest moves</th></tr></thead><tbody>' +
+          d.windows.map(function(w) { return '<tr><td style="text-align:left">' + esc(w.label) + '</td><td>' + (w.spotChgPct != null ? (w.spotChgPct >= 0 ? '+' : '') + w.spotChgPct + '%' : '—') + '</td><td class="mv-bias-bull">' + w.bull.toLocaleString() + '</td><td class="mv-bias-bear">' + w.bear.toLocaleString() + '</td><td><b>' + (w.score >= 0 ? '+' : '') + w.score + '</b></td><td style="text-align:left;font-size:11px">' +
+            w.top.slice(0, 3).map(function(x) { return n2(x.strike, 0) + ' ' + x.type + ' ' + esc(x.label) + ' (' + (x.dOI >= 0 ? '+' : '') + x.dOI.toLocaleString() + ')'; }).join('; ') + '</td></tr>'; }).join('') + '</tbody></table></div>';
+      }
+      h += '<div class="mv-lbl" style="margin:12px 0 2px">ENTRY / SL / TP FROM THE FLOW BIAS</div>' + planCards(d.plans) + optCards(d);
+      return h + '<div style="margin-top:10px">' + commentsHtml(d.comments) + '</div>';
+    }
     function runExtra(kind, btn) {
-      var out = document.getElementById({ quant: 'mvQuantOut', pred: 'mvPredOut', overall: 'mvOverallOut', algo: 'mvAlgoOut', sent: 'mvSentOut', flow: 'mvFlowOut', plan: 'mvPlanOut', bt: 'mvBtOut', sr: 'mvSrOut', rs: 'mvRsOut', mc: 'mvMcOut', vf: 'mvVfOut', se: 'mvSeOut', pa: 'mvPaOut', gp: 'mvGpOut', gs: 'mvGsOut', oc: 'mvOcOut', mp: 'mvMpOut', ar: 'mvArOut', sc: 'mvScOut', hf: 'mvHfOut', ps: 'mvPsOut' }[kind]);
+      var out = document.getElementById({ quant: 'mvQuantOut', pred: 'mvPredOut', overall: 'mvOverallOut', algo: 'mvAlgoOut', sent: 'mvSentOut', flow: 'mvFlowOut', plan: 'mvPlanOut', bt: 'mvBtOut', sr: 'mvSrOut', rs: 'mvRsOut', mc: 'mvMcOut', vf: 'mvVfOut', se: 'mvSeOut', pa: 'mvPaOut', gp: 'mvGpOut', gs: 'mvGsOut', oc: 'mvOcOut', ev: 'mvEvOut', iv: 'mvIvOut', of: 'mvOfOut', mp: 'mvMpOut', ar: 'mvArOut', sc: 'mvScOut', hf: 'mvHfOut', ps: 'mvPsOut' }[kind]);
       if (!curTv) { out.innerHTML = '<div class="mv-unavail">Run Analyse first.</div>'; return; }
-      out.innerHTML = '<div class="mv-unavail">' + ({ quant: 'Running quant analysis…', pred: 'Building predictions…', overall: 'Combining all analyses…', algo: 'Identifying the active algorithm…', sent: 'Reading sentiment (ratings, news, volatility)…', flow: 'Analysing order flow…', plan: 'Building the trade plan from every analysis…', bt: 'Replaying the plan over historical candles…', sr: 'Mapping support and resistance…', rs: 'Comparing with benchmarks…', mc: 'Simulating 3,000 price paths…', vf: 'Fitting the volatility model…', se: 'Computing seasonality…', pa: 'Scanning candlestick and chart patterns…', gp: 'Analysing gaps…', gs: 'Simulating delta-hedged straddles…', oc: 'Reading the option chain (OI, IV, max pain)…', mp: 'Scanning sessions for pump-and-dump footprints…', ar: 'Measuring basis, parity, basket gaps and market-making edge…', sc: 'Scanning 5m scalp setups and backtesting them…', hf: 'Measuring micro-structure on 1-minute bars…', ps: 'Sizing the position…' }[kind]) + ' (fetches 5 timeframes, can take ~20s)</div>';
+      out.innerHTML = '<div class="mv-unavail">' + ({ quant: 'Running quant analysis…', pred: 'Building predictions…', overall: 'Combining all analyses…', algo: 'Identifying the active algorithm…', sent: 'Reading sentiment (ratings, news, volatility)…', flow: 'Analysing order flow…', plan: 'Building the trade plan from every analysis…', bt: 'Replaying the plan over historical candles…', sr: 'Mapping support and resistance…', rs: 'Comparing with benchmarks…', mc: 'Simulating 3,000 price paths…', vf: 'Fitting the volatility model…', se: 'Computing seasonality…', pa: 'Scanning candlestick and chart patterns…', gp: 'Analysing gaps…', gs: 'Simulating delta-hedged straddles…', oc: 'Reading the option chain (OI, IV, max pain)…', ev: 'Building the event calendar…', iv: 'Loading several expiries and building the IV surface…', of: 'Measuring OI build-up and unwinding…', mp: 'Scanning sessions for pump-and-dump footprints…', ar: 'Measuring basis, parity, basket gaps and market-making edge…', sc: 'Scanning 5m scalp setups and backtesting them…', hf: 'Measuring micro-structure on 1-minute bars…', ps: 'Sizing the position…' }[kind]) + ' (fetches 5 timeframes, can take ~20s)</div>';
       if (kind === 'ps' && !(parseFloat(document.getElementById('mvPsCap').value) > 0)) { out.innerHTML = '<div class="mv-unavail">Enter your trading capital first.</div>'; return; }
       btn.disabled = true;
-      fetch('/api/dashboard/' + ({ quant: 'quant', pred: 'predict', overall: 'overall', algo: 'algo', sent: 'sentiment', flow: 'orderflow', plan: 'tradeplan', bt: 'backtest', sr: 'srmap', rs: 'relstrength', mc: 'mcone', vf: 'volforecast', se: 'seasonality', pa: 'patterns', gp: 'gaps', gs: 'gammascalp', oc: 'optionchain', mp: 'manipulation', ar: 'arbitrage', sc: 'scalping', hf: 'hft', ps: 'possize' }[kind]) + '?tv=' + encodeURIComponent(curTv) +
+      fetch('/api/dashboard/' + ({ quant: 'quant', pred: 'predict', overall: 'overall', algo: 'algo', sent: 'sentiment', flow: 'orderflow', plan: 'tradeplan', bt: 'backtest', sr: 'srmap', rs: 'relstrength', mc: 'mcone', vf: 'volforecast', se: 'seasonality', pa: 'patterns', gp: 'gaps', gs: 'gammascalp', oc: 'optionchain', ev: 'events', iv: 'ivsurface', of: 'oiflow', mp: 'manipulation', ar: 'arbitrage', sc: 'scalping', hf: 'hft', ps: 'possize' }[kind]) + '?tv=' + encodeURIComponent(curTv) +
         (kind === 'ps' ? psQuery() : '') + (kind === 'oc' ? '&exp=' + encodeURIComponent(document.getElementById('mvOcExp').value) : '') +
         ((kind === 'gs' && document.getElementById('mvGsIv') && document.getElementById('mvGsIv').value) ? '&iv=' + encodeURIComponent(document.getElementById('mvGsIv').value) : '') +
         ((kind === 'mc' && curPlan && curPlan.side) ? '&side=' + curPlan.side + '&entry=' + curPlan.entry + '&sl=' + curPlan.sl + '&tp1=' + curPlan.tp1 + '&tp2=' + curPlan.tp2 : ''))
         .then(function(r) { return r.json(); }).then(function(d) {
           btn.disabled = false;
           if (!d || !d.success) { out.innerHTML = '<div class="mv-unavail">' + esc((d && d.error) || 'Failed') + '</div>'; return; }
-          out.innerHTML = ({ quant: renderQuant, pred: renderPred, algo: renderAlgo, sent: renderSent, flow: renderFlow, plan: renderPlan, bt: renderBt, sr: renderSr, rs: renderRs, mc: renderMc, vf: renderVf, se: renderSe, pa: renderPa, gp: renderGp, gs: renderGs, oc: renderOc, mp: renderMp, ar: renderAr, sc: renderSc, hf: renderHf, ps: renderPs, overall: renderOverall }[kind])(d);
+          out.innerHTML = ({ quant: renderQuant, pred: renderPred, algo: renderAlgo, sent: renderSent, flow: renderFlow, plan: renderPlan, bt: renderBt, sr: renderSr, rs: renderRs, mc: renderMc, vf: renderVf, se: renderSe, pa: renderPa, gp: renderGp, gs: renderGs, oc: renderOc, ev: renderEv, iv: renderIv, of: renderOf, mp: renderMp, ar: renderAr, sc: renderSc, hf: renderHf, ps: renderPs, overall: renderOverall }[kind])(d);
         }).catch(function() { btn.disabled = false; out.innerHTML = '<div class="mv-unavail">Network error.</div>'; });
     }
     var qBtn = document.getElementById('mvQuantBtn'), pBtn = document.getElementById('mvPredBtn');
@@ -28548,7 +29215,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     if (fBtn) fBtn.addEventListener('click', function() { runExtra('flow', fBtn); });
     var plBtn = document.getElementById('mvPlanBtn'), pdfBtn = document.getElementById('mvPdfBtn');
     if (plBtn) plBtn.addEventListener('click', function() { runExtra('plan', plBtn); });
-    [['mvBtBtn', 'bt'], ['mvSrBtn', 'sr'], ['mvRsBtn', 'rs'], ['mvMcBtn', 'mc'], ['mvVfBtn', 'vf'], ['mvSeBtn', 'se'], ['mvPaBtn', 'pa'], ['mvGpBtn', 'gp'], ['mvGsBtn', 'gs'], ['mvOcBtn', 'oc'], ['mvMpBtn', 'mp'], ['mvArBtn', 'ar'], ['mvScBtn', 'sc'], ['mvHfBtn', 'hf'], ['mvPsBtn', 'ps']].forEach(function(x) {
+    [['mvBtBtn', 'bt'], ['mvSrBtn', 'sr'], ['mvRsBtn', 'rs'], ['mvMcBtn', 'mc'], ['mvVfBtn', 'vf'], ['mvSeBtn', 'se'], ['mvPaBtn', 'pa'], ['mvGpBtn', 'gp'], ['mvGsBtn', 'gs'], ['mvOcBtn', 'oc'], ['mvEvBtn', 'ev'], ['mvIvBtn', 'iv'], ['mvOfBtn', 'of'], ['mvMpBtn', 'mp'], ['mvArBtn', 'ar'], ['mvScBtn', 'sc'], ['mvHfBtn', 'hf'], ['mvPsBtn', 'ps']].forEach(function(x) {
       var b = document.getElementById(x[0]);
       if (b) b.addEventListener('click', function() { runExtra(x[1], b); });
     });
