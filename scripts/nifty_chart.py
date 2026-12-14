@@ -6583,7 +6583,7 @@ def _dash_report_pdf(tv):
         f_mc = ex.submit(_dash_mcone, tv); f_vf = ex.submit(_dash_volforecast, tv); f_se = ex.submit(_dash_seasonality, tv)
         f_pa = ex.submit(_dash_patterns, tv); f_gp = ex.submit(_dash_gaps, tv)
         f_gs = ex.submit(_dash_gammascalp, tv)
-        f_sc = ex.submit(_dash_scalping, tv); f_hf = ex.submit(_dash_hft, tv)
+        f_sc = ex.submit(_dash_scalping, tv); f_hf = ex.submit(_dash_hft, tv); f_oc = ex.submit(_dash_optionchain, tv)
         mcr = f_mc.result(); vfr = f_vf.result(); ser = f_se.result(); par = f_pa.result(); gpr = f_gp.result()
         try: gsr = f_gs.result()
         except Exception: gsr = None
@@ -6591,6 +6591,9 @@ def _dash_report_pdf(tv):
         except Exception: scr = None
         try: hfr = f_hf.result()
         except Exception: hfr = None
+        try: ocr = f_oc.result()
+        except Exception: ocr = None
+        if ocr and ocr.get('error'): ocr = None
     if not any(out.values()):
         return None
     tp = _dash_tradeplan(tv, overall=ov, algo=al, sent=se, flow=fl)
@@ -6874,6 +6877,21 @@ def _dash_report_pdf(tv):
         plan_rows(hfr['plans'])
         pdf.mono('%-34s %-8s %s' % ('Strategy', 'Viable', 'Evidence'), ['%-34s %-8s %s' % (x['name'][:34], 'possible' if x['ok'] else 'no', x['note'][:70]) for x in hfr['strategies']], 6.8)
         for c in hfr['comments']:
+            pdf.para(c['text'], 8.4, label=c['title'])
+
+    # 20) option chain
+    if ocr:
+        pdf.heading('20. Option chain analysis')
+        pdf.para(ocr['decision'], 9.5, colr('BULL' if ocr['bias'] == 'BULLISH' else ('BEAR' if ocr['bias'] == 'BEARISH' else 'X')), bold=True)
+        pdf.kv([('Spot', _pf(ocr['spot'])), ('Expiry', '%s (%.1f d)' % (ocr['expiry'], ocr['dte'])), ('ATM IV', '%.1f%%' % ocr['atmIV']), ('Straddle', _pf(ocr['straddle'])),
+                ('PCR', str(ocr['pcr'])), ('Max pain', str(ocr['maxPain'])), ('Support wall', str(ocr['wallsSup'][0]['strike']) if ocr['wallsSup'] else '-'), ('Resistance wall', str(ocr['wallsRes'][0]['strike']) if ocr['wallsRes'] else '-')], 8.8)
+        plan_rows(ocr['plans'])
+        if ocr['optionTrade']:
+            o = ocr['optionTrade']
+            pdf.para('BUY %.0f %s: entry %s, SL %s, TP1 %s, TP2 %s (premium)' % (o['strike'], o['type'], _pf(o['entry']), _pf(o['sl']), _pf(o['tp1']), _pf(o['tp2'])), 8.6, label='Option buying plan')
+        for s_ in ocr['structures']:
+            pdf.para('%s: entry credit %s, SL (buy back) %s, TP1 %s, TP2 %s' % (s_['legs'], _pf(s_['entry']), _pf(s_['sl']), _pf(s_['tp1']), _pf(s_['tp2'])), 8.6, label=s_['name'])
+        for c in ocr['comments']:
             pdf.para(c['text'], 8.4, label=c['title'])
 
     pdf.space(8)
@@ -8949,6 +8967,405 @@ def dashboard_possize():
         return jsonify({'success': False, 'error': 'Position sizing failed: ' + str(e)[:200]}), 500
     if r.get('error'):
         return jsonify({'success': False, 'error': r['error']}), 422
+    r.update({'success': True, 'tvSymbol': tv})
+    return jsonify(r)
+
+# --- Symbol tab: Option chain analysis (OI walls, PCR, max pain, IV skew) with Entry / SL / TP. ---
+_OC_CACHE = {}
+_OC_TTL = 30
+_OC_WINDOW = 15                # strikes each side of ATM
+
+def _oc_underlying(tv):
+    base = _SENT_INDEX_BASE.get(tv)
+    if base:
+        return base, ('BFO' if base == 'SENSEX' else 'NFO')
+    if tv.startswith('NSE:'):
+        return tv.split(':', 1)[1], 'NFO'
+    return None, None
+
+def _oc_dte(expiry):
+    from datetime import timedelta as _td
+    exp = datetime.strptime(expiry, '%Y-%m-%d') + _td(hours=15, minutes=30)
+    now = _tg_now_ist().replace(tzinfo=None)
+    return max((exp - now).total_seconds() / 86400.0, 0.02)
+
+def _oc_lot(base, opt_exch):
+    try:
+        for i in _zo_load_opt_instruments(opt_exch):
+            if i.get('name', '').upper() == base.upper() and i.get('lot_size'):
+                return int(float(i['lot_size']))
+    except Exception:
+        pass
+    return None
+
+def _oc_nse(base, which):
+    if base not in ('NIFTY', 'BANKNIFTY', 'FINNIFTY'):
+        return None
+    raw = _strat_fetch_nse_raw(base)
+    if not raw:
+        return None
+    rec = raw.get('records') or {}
+    spot = float(rec.get('underlyingValue') or 0)
+    em = {}
+    for e in (rec.get('expiryDates') or []):
+        try: em[datetime.strptime(e, '%d-%b-%Y').strftime('%Y-%m-%d')] = e
+        except Exception: pass
+    exps = sorted(em)
+    if not exps:
+        return None
+    tgt = exps[min(which, len(exps) - 1)]
+    rows = []
+    for r in (rec.get('data') or []):
+        if r.get('expiryDate') != em[tgt]:
+            continue
+        k = float(r.get('strikePrice') or 0)
+        if k <= 0:
+            continue
+        ce, pe = r.get('CE') or {}, r.get('PE') or {}
+        rows.append({'strike': k, 'ceOI': int(ce.get('openInterest') or 0), 'peOI': int(pe.get('openInterest') or 0),
+                     'ceChg': int(ce.get('changeinOpenInterest') or 0), 'peChg': int(pe.get('changeinOpenInterest') or 0),
+                     'ceIV': float(ce.get('impliedVolatility') or 0), 'peIV': float(pe.get('impliedVolatility') or 0),
+                     'ceLTP': float(ce.get('lastPrice') or 0), 'peLTP': float(pe.get('lastPrice') or 0),
+                     'ceVol': int(ce.get('totalTradedVolume') or 0), 'peVol': int(pe.get('totalTradedVolume') or 0)})
+    return {'spot': spot, 'expiries': exps, 'expiry': tgt, 'rows': rows, 'source': 'NSE option chain (live)', 'hasChg': True} if rows else None
+
+def _oc_kite(base, opt_exch, spot, which, api_key):
+    chain_all = [i for i in _zo_load_opt_instruments(opt_exch) if i.get('name', '').upper() == base.upper()]
+    if not chain_all:
+        return {'error': 'No listed options found for %s on %s - options are only available for F&O symbols.' % (base, opt_exch)}
+    today = datetime.now().strftime('%Y-%m-%d')
+    exps = sorted({i['expiry'] for i in chain_all if i.get('expiry') and i['expiry'] >= today})
+    if not exps:
+        return {'error': 'No live expiries for ' + base}
+    tgt = exps[min(which, len(exps) - 1)]
+    chain = [i for i in chain_all if i.get('expiry') == tgt and i['strike'] > 0]
+    strikes = sorted({i['strike'] for i in chain})
+    if not strikes:
+        return {'error': 'No strikes for ' + base}
+    ai = min(range(len(strikes)), key=lambda j: abs(strikes[j] - spot))
+    keep = set(strikes[max(0, ai - _OC_WINDOW):ai + _OC_WINDOW + 1])
+    legs = [i for i in chain if i['strike'] in keep]
+    quotes = _kite_quote_batch(api_key, [(i['exchange'], i['symbol']) for i in legs])
+    if not quotes:
+        return {'error': 'Zerodha returned no option quotes (check the connection / market hours).'}
+    dte = _oc_dte(tgt)
+    by = {}
+    for i in legs:
+        q = quotes.get(i['exchange'] + ':' + i['symbol']) or {}
+        ltp = float(q.get('last_price') or 0)
+        t = i['type']
+        row = by.setdefault(i['strike'], {'strike': i['strike'], 'ceOI': 0, 'peOI': 0, 'ceChg': None, 'peChg': None, 'ceIV': 0.0, 'peIV': 0.0, 'ceLTP': 0.0, 'peLTP': 0.0, 'ceVol': 0, 'peVol': 0})
+        k = 'ce' if t == 'CE' else 'pe'
+        row[k + 'LTP'] = ltp; row[k + 'OI'] = int(q.get('oi') or 0); row[k + 'Vol'] = int(q.get('volume') or 0)
+        iv = _bs_iv_from_price(ltp, spot, i['strike'], dte, t) if ltp > 0 else None
+        row[k + 'IV'] = round(iv * 100, 2) if iv else 0.0
+    rows = sorted(by.values(), key=lambda r: r['strike'])
+    return {'spot': spot, 'expiries': exps, 'expiry': tgt, 'rows': rows, 'source': 'Zerodha Kite option quotes (IV inverted from price)', 'hasChg': False}
+
+def _oc_load(tv, which=0):
+    key = (tv, which)
+    ent = _OC_CACHE.get(key)
+    if ent and _zd_time.time() - ent[0] < _OC_TTL:
+        return ent[1]
+    base, opt_exch = _oc_underlying(tv)
+    if not base:
+        return {'error': 'Option chains are available for NSE/BSE F&O symbols (indices and F&O stocks), not for %s.' % tv}
+    cs = _dash_candles(tv, '5m') or _dash_candles(tv, '1d')
+    spot = cs[-1]['close'] if cs else 0.0
+    res = None
+    try:
+        res = _oc_nse(base, which)
+    except Exception:
+        res = None
+    if not res:
+        api_key = _dash_active_kite_session()
+        if not api_key:
+            return {'error': 'No option-chain source: NSE\'s public chain is blocked from this server and Zerodha is not connected. Connect Zerodha (Kite) and try again.'}
+        if spot <= 0:
+            return {'error': 'Could not read the spot price for ' + tv}
+        res = _oc_kite(base, opt_exch, spot, which, api_key)
+        if res.get('error'):
+            return res
+    else:
+        spot = res['spot'] or spot
+    res['spot'] = spot
+    res['base'] = base
+    res['lot'] = _oc_lot(base, opt_exch)
+    _OC_CACHE[key] = (_zd_time.time(), res)
+    return res
+
+def _oc_analyse(tv, ch, d1, h1):
+    spot, expiry, rows_all = ch['spot'], ch['expiry'], sorted(ch['rows'], key=lambda r: r['strike'])
+    if len(rows_all) < 5 or spot <= 0:
+        return {'error': 'The option chain has too few strikes to analyse.'}
+    ai = min(range(len(rows_all)), key=lambda j: abs(rows_all[j]['strike'] - spot))
+    rows = rows_all[max(0, ai - _OC_WINDOW):ai + _OC_WINDOW + 1]
+    atm_i = min(range(len(rows)), key=lambda j: abs(rows[j]['strike'] - spot))
+    atm = rows[atm_i]
+    step = min(rows[j + 1]['strike'] - rows[j]['strike'] for j in range(len(rows) - 1))
+    dte = _oc_dte(expiry); t_y = dte / 365.0
+    has_chg = bool(ch.get('hasChg'))
+    lot = ch.get('lot')
+    r2 = lambda v: round(v, 2)
+    # ---- ATM IV, straddle, expected move ----
+    near = rows[max(0, atm_i - 1):atm_i + 2]
+    ivs = [x for r in near for x in (r['ceIV'], r['peIV']) if x and x > 0]
+    atm_iv = sum(ivs) / len(ivs) if ivs else None
+    if atm_iv is None:
+        return {'error': 'No implied-volatility data in the chain (market closed or illiquid).'}
+    ce_p = atm['ceLTP'] or _bs_price(spot, atm['strike'], atm_iv / 100, t_y, 'CE')
+    pe_p = atm['peLTP'] or _bs_price(spot, atm['strike'], atm_iv / 100, t_y, 'PE')
+    straddle = ce_p + pe_p
+    exp_move = straddle
+    sigma_move = spot * atm_iv / 100 * t_y ** 0.5
+    # ---- OI structure ----
+    tot_ce = sum(r['ceOI'] for r in rows); tot_pe = sum(r['peOI'] for r in rows)
+    pcr = tot_pe / tot_ce if tot_ce else None
+    vce = sum(r['ceVol'] for r in rows); vpe = sum(r['peVol'] for r in rows)
+    pcr_v = vpe / vce if vce else None
+    def payout(K):
+        return sum(r['ceOI'] * max(K - r['strike'], 0) + r['peOI'] * max(r['strike'] - K, 0) for r in rows)
+    max_pain = min((r['strike'] for r in rows), key=payout) if (tot_ce + tot_pe) else None
+    res_list = sorted([(r['strike'], r['ceOI']) for r in rows if r['strike'] >= spot and r['ceOI'] > 0], key=lambda x: -x[1])[:5]
+    sup_list = sorted([(r['strike'], r['peOI']) for r in rows if r['strike'] <= spot and r['peOI'] > 0], key=lambda x: -x[1])[:5]
+    walls_res = [{'strike': s, 'oi': o, 'share': round(o / tot_ce * 100, 1) if tot_ce else 0} for s, o in res_list[:3]]
+    walls_sup = [{'strike': s, 'oi': o, 'share': round(o / tot_pe * 100, 1) if tot_pe else 0} for s, o in sup_list[:3]]
+    chg_info = None
+    if has_chg:
+        add_ce = sorted([(r['strike'], r['ceChg']) for r in rows if r['ceChg']], key=lambda x: -x[1])[:2]
+        add_pe = sorted([(r['strike'], r['peChg']) for r in rows if r['peChg']], key=lambda x: -x[1])[:2]
+        dce = sum(r['ceChg'] for r in rows); dpe = sum(r['peChg'] for r in rows)
+        chg_info = {'addCE': add_ce, 'addPE': add_pe, 'netCE': dce, 'netPE': dpe}
+    # ---- IV skew (25-delta put vs call) ----
+    def iv_at_delta(otype, target):
+        best = None
+        for r in rows:
+            iv = r['ceIV'] if otype == 'CE' else r['peIV']
+            if not iv:
+                continue
+            dl = abs(_bs_delta(spot, r['strike'], iv, dte, otype))
+            if best is None or abs(dl - target) < best[0]:
+                best = (abs(dl - target), iv, r['strike'])
+        return best
+    p25, c25 = iv_at_delta('PE', 0.25), iv_at_delta('CE', 0.25)
+    skew = (p25[1] - c25[1]) if (p25 and c25) else None
+    # realised vol for the IV-vs-RV read
+    rv = None
+    if d1 and len(d1) > 25:
+        rets = [math.log(d1[i]['close'] / d1[i - 1]['close']) for i in range(len(d1) - 20, len(d1)) if d1[i - 1]['close'] > 0]
+        if len(rets) >= 15:
+            m = sum(rets) / len(rets)
+            rv = (sum((x - m) ** 2 for x in rets) / (len(rets) - 1)) ** 0.5 * (252 ** 0.5) * 100
+    iv_rv = (atm_iv / rv) if rv else None
+    atr_h = (_bt_atr_series(h1)[-1] if (h1 and len(h1) > 20) else 0.0) or exp_move / 3.0
+    t_trend = _sc_trend(h1) if h1 else 0
+    # ---- bias score ----
+    comps = []
+    def add(name, v, why):
+        comps.append({'name': name, 'score': round(v, 2), 'why': why})
+    if pcr is not None:
+        v = 1.0 if pcr >= 1.3 else (0.5 if pcr >= 1.1 else (-1.0 if pcr <= 0.7 else (-0.5 if pcr <= 0.9 else 0.0)))
+        add('Put/Call OI ratio', v, 'PCR %.2f - %s' % (pcr, 'heavy put writing = support' if v > 0 else ('heavy call writing = cap' if v < 0 else 'balanced')))
+    if max_pain and dte <= 5:
+        pull = (max_pain - spot) / spot
+        v = max(-1.0, min(1.0, pull / 0.01)) * 0.6
+        add('Max-pain pull', v, 'max pain %.0f is %+.2f%% from spot with %.1f days left' % (max_pain, pull * 100, dte))
+    if sup_list and res_list:
+        ds, dr = spot - sup_list[0][0], res_list[0][0] - spot
+        if ds > 0 or dr > 0:
+            v = 0.5 if (dr > 2 * max(ds, 1e-9)) else (-0.5 if (ds > 2 * max(dr, 1e-9)) else 0.0)
+            add('Room between OI walls', v, 'support wall %.0f is %.0f pts below, resistance wall %.0f is %.0f pts above' % (sup_list[0][0], ds, res_list[0][0], dr))
+    if skew is not None:
+        v = 0.3 if skew < -1 else (-0.3 if skew > 2.5 else 0.0)
+        add('IV skew', v, '25-delta put IV minus call IV = %+.1f pts (%s)' % (skew, 'downside hedging demand' if skew > 2.5 else ('call chasing' if skew < -1 else 'normal')))
+    if chg_info and (abs(chg_info['netPE']) + abs(chg_info['netCE'])) > 0:
+        v = (chg_info['netPE'] - chg_info['netCE']) / float(abs(chg_info['netPE']) + abs(chg_info['netCE'])) * 0.7
+        add('OI change today', v, 'put OI %+d vs call OI %+d' % (chg_info['netPE'], chg_info['netCE']))
+    add('Underlying 1h trend', 0.6 * t_trend, {1: 'EMA9 above EMA21', -1: 'EMA9 below EMA21', 0: 'flat'}[t_trend])
+    score = sum(c['score'] for c in comps) / max(1.0, len(comps) * 0.7)
+    score = max(-1.0, min(1.0, score))
+    bias = 'BULLISH' if score >= 0.2 else ('BEARISH' if score <= -0.2 else 'RANGE-BOUND')
+    # ---- underlying Entry / SL / TP from the OI walls ----
+    def pick_wall(sg, mode):
+        base_l = sup_list if sg > 0 else res_list
+        if base_l:
+            top = base_l[0][1]
+            strong = [s for s, o in base_l if o >= 0.5 * top]
+            return (max(strong) if sg > 0 else min(strong)), True
+        return spot - sg * exp_move, False
+    def u_plan(sg, mode):
+        w, real = pick_wall(sg, mode)
+        gap = (spot - w) * sg
+        if mode == 'range':
+            entry = w + sg * 0.3 * step; etype = '%s LIMIT at %.2f (just inside the %s wall %.0f)' % ('BUY' if sg > 0 else 'SELL', entry, 'put-OI support' if sg > 0 else 'call-OI resistance', w)
+        elif gap <= 0.5 * exp_move:
+            entry = spot; etype = 'MARKET near %.2f (price is only %.0f pts from the %s wall %.0f)' % (spot, abs(spot - w), 'put-OI support' if sg > 0 else 'call-OI resistance', w)
+        else:
+            a, b = w + sg * 0.5 * step, spot - sg * 0.5 * exp_move
+            entry = sg * max(sg * a, sg * b); etype = '%s LIMIT at %.2f (pullback toward the %s wall %.0f)' % ('BUY' if sg > 0 else 'SELL', entry, 'put-OI support' if sg > 0 else 'call-OI resistance', w)
+        sl = w - sg * max(0.3 * step, 0.5 * atr_h)
+        dist = (entry - sl) * sg
+        if dist < 0.6 * atr_h:
+            sl = entry - sg * 0.6 * atr_h; dist = 0.6 * atr_h
+        if dist > 1.5 * exp_move:
+            sl = entry - sg * 1.5 * exp_move; dist = 1.5 * exp_move
+        tg_l = res_list if sg > 0 else sup_list
+        tg = sorted([s for s, o in tg_l if (s - entry) * sg > 0], key=lambda s: (s - entry) * sg)
+        t1 = next((s for s in tg if (s - entry) * sg >= 0.9 * dist), None)
+        t1 = t1 if t1 is not None else entry + sg * 1.5 * dist
+        if mode == 'range' and max_pain and (max_pain - entry) * sg >= 0.9 * dist:
+            t1 = max_pain if (max_pain - entry) * sg < (t1 - entry) * sg else t1
+        t2 = next((s for s in tg if (s - t1) * sg >= 0.5 * dist), None)
+        if t2 is None and max_pain and (max_pain - t1) * sg >= 0.5 * dist:
+            t2 = max_pain
+        t2 = t2 if t2 is not None else entry + sg * 3 * dist
+        return {'side': 'LONG' if sg > 0 else 'SHORT', 'label': 'OI wall ' + ('range fade' if mode == 'range' else 'directional'), 'active': mode != 'range', 'kind': 'signal' if mode != 'range' else 'conditional',
+                'entryType': etype, 'entry': r2(entry), 'sl': r2(sl), 'tp1': r2(t1), 'tp2': r2(t2), 'risk': r2(dist), 'riskBps': round(dist / entry * 1e4, 1),
+                'rr1': r2(abs(t1 - entry) / dist), 'rr2': r2(abs(t2 - entry) / dist), 'wall': w, 'realWall': real,
+                'trigger': ('Stop sits beyond the %.0f wall: if price closes through it, the writers\' defence has failed. TP1 = nearest opposing OI wall / %.1fR, TP2 = next wall / max pain.' % (w, abs(t1 - entry) / dist)) if mode != 'range' else
+                           ('Only if price reaches the wall and a 15m candle rejects it; stop beyond the wall; TP1 = %s, TP2 = the opposite wall.' % ('max pain / mid-range' if max_pain else 'mid-range'))}
+    plans = []
+    if bias == 'BULLISH':
+        plans.append(u_plan(1, 'dir'))
+    elif bias == 'BEARISH':
+        plans.append(u_plan(-1, 'dir'))
+    else:
+        plans.append(u_plan(1, 'range')); plans.append(u_plan(-1, 'range'))
+    # ---- option trade (buy) repriced with Black-Scholes at the underlying levels ----
+    row_by = {r['strike']: r for r in rows}
+    t_after = max(dte - 0.25, 0.02) / 365.0
+    def opt_buy(p):
+        sg = 1 if p['side'] == 'LONG' else -1; ot = 'CE' if sg > 0 else 'PE'
+        cands = [r for r in rows if (r['ceLTP'] if ot == 'CE' else r['peLTP']) > 0 and (r['ceIV'] if ot == 'CE' else r['peIV']) > 0]
+        if not cands:
+            return None
+        r = min(cands, key=lambda r: abs(abs(_bs_delta(spot, r['strike'], r['ceIV'] if ot == 'CE' else r['peIV'], dte, ot)) - 0.55))
+        iv = r['ceIV'] if ot == 'CE' else r['peIV']; ltp = r['ceLTP'] if ot == 'CE' else r['peLTP']
+        dl = _bs_delta(spot, r['strike'], iv, dte, ot)
+        px = lambda u: _bs_price(u, r['strike'], iv / 100, t_after, ot)
+        e = ltp; sl_ = max(px(p['sl']), 0.0); t1_ = px(p['tp1']); t2_ = px(p['tp2'])
+        risk = e - sl_
+        return {'type': ot, 'strike': r['strike'], 'expiry': expiry, 'iv': round(iv, 1), 'delta': round(dl, 2), 'entry': r2(e), 'sl': r2(sl_), 'tp1': r2(t1_), 'tp2': r2(t2_),
+                'rr1': r2((t1_ - e) / risk) if risk > 0 else None, 'rr2': r2((t2_ - e) / risk) if risk > 0 else None, 'riskPct': round(risk / e * 100, 0) if e else None,
+                'lot': lot, 'costPerLot': r2(e * lot) if lot else None, 'maxLossPerLot': r2(risk * lot) if lot else None, 'underlyingPlan': '%s %.2f / SL %.2f' % (p['side'], p['entry'], p['sl'])}
+    # ---- defined-risk credit structure at the OI walls ----
+    def credit_spread(sg):
+        ot = 'PE' if sg > 0 else 'CE'; k = 'pe' if sg > 0 else 'ce'
+        w, _ = pick_wall(sg, 'dir')
+        cand = [r['strike'] for r in rows if (r['strike'] <= w if sg > 0 else r['strike'] >= w) and r[k + 'LTP'] > 0]
+        if not cand:
+            return None
+        short = max(cand) if sg > 0 else min(cand)
+        longk = short - sg * 2 * step
+        if longk not in row_by or row_by[longk][k + 'LTP'] <= 0:
+            return None
+        sp, lp = row_by[short][k + 'LTP'], row_by[longk][k + 'LTP']
+        credit = sp - lp; width = abs(short - longk)
+        if credit <= 0:
+            return None
+        iv_s = row_by[short][k + 'IV']
+        pop = (1 - abs(_bs_delta(spot, short, iv_s, dte, ot))) * 100 if iv_s else None
+        return {'name': 'Bull put spread' if sg > 0 else 'Bear call spread', 'legs': 'SELL %.0f %s @ %.2f, BUY %.0f %s @ %.2f' % (short, ot, sp, longk, ot, lp), 'short': short, 'long': longk,
+                'credit': r2(credit), 'width': width, 'maxProfit': r2(credit * (lot or 1)), 'maxLoss': r2((width - credit) * (lot or 1)), 'pop': round(pop) if pop else None,
+                'entry': r2(credit), 'sl': r2(credit * 2), 'tp1': r2(credit * 0.5), 'tp2': r2(credit * 0.25), 'be': r2(short - sg * credit)}
+    structures = []
+    if bias == 'BULLISH':
+        structures.append(credit_spread(1))
+    elif bias == 'BEARISH':
+        structures.append(credit_spread(-1))
+    else:
+        a, b = credit_spread(1), credit_spread(-1)
+        if a and b:
+            structures.append({'name': 'Iron condor', 'legs': a['legs'] + '  |  ' + b['legs'], 'short': None, 'long': None, 'credit': r2(a['credit'] + b['credit']), 'width': max(a['width'], b['width']),
+                               'maxProfit': r2(a['maxProfit'] + b['maxProfit']), 'maxLoss': r2((max(a['width'], b['width']) - a['credit'] - b['credit']) * (lot or 1)), 'pop': None,
+                               'entry': r2(a['credit'] + b['credit']), 'sl': r2((a['credit'] + b['credit']) * 2), 'tp1': r2((a['credit'] + b['credit']) * 0.5), 'tp2': r2((a['credit'] + b['credit']) * 0.25),
+                               'be': ''})
+        else:
+            structures += [x for x in (a, b) if x]
+    structures = [s for s in structures if s]
+    option_trade = opt_buy(plans[0]) if bias != 'RANGE-BOUND' else None
+    # iron-condor break-evens (clean computation)
+    for s_ in structures:
+        if s_['name'] == 'Iron condor':
+            a_, b_ = credit_spread(1), credit_spread(-1)
+            s_['be'] = '%.2f / %.2f' % (a_['short'] - s_['credit'], b_['short'] + s_['credit'])
+    # ---- commentary ----
+    C = []
+    pcr_txt = ('%.2f' % pcr) if pcr is not None else 'n/a'
+    C.append({'title': 'Option chain summary', 'text': '%s spot %.2f, expiry %s (%.1f days left). ATM strike %.0f, ATM implied vol %.1f%%. The ATM straddle costs %.2f (%.2f%% of spot): the market prices a move of about +/-%.2f to %.2f - %.2f by expiry (1 sigma = %.2f).%s' % (
+        tv, spot, expiry, dte, atm['strike'], atm_iv, straddle, straddle / spot * 100, exp_move, spot - exp_move, spot + exp_move, sigma_move,
+        '' if lot is None else ' Lot size %d.' % lot)})
+    C.append({'title': 'Open interest & PCR', 'text': 'In the %d strikes around spot, call OI is %s and put OI is %s: OI put/call ratio %s%s. %s' % (
+        len(rows), format(tot_ce, ','), format(tot_pe, ','), pcr_txt, (', volume PCR %.2f' % pcr_v) if pcr_v else '',
+        ('Put writers outweigh call writers - the market is positioned for support.' if (pcr or 0) >= 1.1 else ('Call writers dominate - rallies face supply.' if (pcr or 9) <= 0.9 else 'Positioning is balanced.')) if pcr is not None else '')})
+    C.append({'title': 'OI walls (support / resistance)', 'text': 'Resistance (call OI): %s. Support (put OI): %s. Option writers defend these strikes, so price tends to stall there; a close through a wall often triggers short-covering / unwinding in the direction of the break.' % (
+        ', '.join('%.0f (%s, %.0f%% of call OI)' % (w['strike'], format(w['oi'], ','), w['share']) for w in walls_res) or 'none above spot',
+        ', '.join('%.0f (%s, %.0f%% of put OI)' % (w['strike'], format(w['oi'], ','), w['share']) for w in walls_sup) or 'none below spot')})
+    if max_pain:
+        C.append({'title': 'Max pain', 'text': 'Max pain is %.0f (%+.2f%% from spot): the strike at which option buyers collectively lose the most. %s' % (
+            max_pain, (max_pain - spot) / spot * 100, 'With %.1f days to expiry it tends to act as a magnet, so expect a drift toward it.' % dte if dte <= 3 else 'It is a weak guide this far from expiry (%.1f days).' % dte)})
+    if chg_info:
+        C.append({'title': 'Positioning change today', 'text': 'Largest call-OI additions: %s; largest put-OI additions: %s. Net change: calls %+d, puts %+d. %s' % (
+            ', '.join('%.0f (%+d)' % x for x in chg_info['addCE']) or 'none', ', '.join('%.0f (%+d)' % x for x in chg_info['addPE']) or 'none', chg_info['netCE'], chg_info['netPE'],
+            'Fresh put writing outpaces calls - bullish.' if chg_info['netPE'] > chg_info['netCE'] * 1.2 and chg_info['netPE'] > 0 else ('Fresh call writing outpaces puts - bearish.' if chg_info['netCE'] > chg_info['netPE'] * 1.2 and chg_info['netCE'] > 0 else 'No clear dominance in new positions.'))})
+    else:
+        C.append({'title': 'Positioning change today', 'text': 'Not available: the Zerodha quote feed gives current OI but not the change versus the previous close. Use the NSE feed (when reachable) for build-up / unwinding detail.'})
+    C.append({'title': 'Implied volatility & skew', 'text': 'ATM IV %.1f%%%s. %s%s' % (
+        atm_iv, (' vs 20-day realised %.1f%% (ratio %.2f)' % (rv, iv_rv)) if rv else '',
+        ('Options are %s relative to realised movement - %s. ' % (('expensive', 'favour selling premium / credit spreads over buying') if iv_rv > 1.25 else (('cheap', 'favour buying options') if iv_rv < 0.85 else ('fairly priced', 'neither buying nor selling has an obvious edge')))) if iv_rv else '',
+        ('25-delta skew: put IV %.1f%% vs call IV %.1f%% (%+.1f pts) - %s.' % (p25[1], c25[1], skew, 'traders pay up for downside protection' if skew > 2.5 else ('upside calls are bid - chase / euphoria' if skew < -1 else 'a normal, balanced smile'))) if skew is not None else '')})
+    C.append({'title': 'Bias', 'text': '%s (score %+.2f). %s.' % (bias, score, '; '.join('%s %+.1f (%s)' % (c['name'], c['score'], c['why']) for c in comps))})
+    p0 = plans[0]
+    if bias == 'RANGE-BOUND':
+        C.append({'title': 'Underlying trade (Entry / SL / TP)', 'text': 'No directional edge - the chain says range-bound between the walls. Fade the edges: LONG %.2f (SL %.2f, TP1 %.2f, TP2 %.2f) at support, SHORT %.2f (SL %.2f, TP1 %.2f, TP2 %.2f) at resistance. Take only the side price actually reaches, on a rejection candle.' % (
+            plans[0]['entry'], plans[0]['sl'], plans[0]['tp1'], plans[0]['tp2'], plans[1]['entry'], plans[1]['sl'], plans[1]['tp1'], plans[1]['tp2'])})
+    else:
+        C.append({'title': 'Underlying trade (Entry / SL / TP)', 'text': '%s %s. Stop %.2f (%.2f away, beyond the %.0f OI wall%s), TP1 %.2f (%.1fR), TP2 %.2f (%.1fR). The stop is placed past the writers\' strike because a break of it invalidates the setup.%s' % (
+            p0['side'], p0['entryType'], p0['sl'], p0['risk'], p0['wall'], '' if p0['realWall'] else ' (no OI wall found - 1-sigma level used)', p0['tp1'], p0['rr1'], p0['tp2'], p0['rr2'],
+            '')})
+    if option_trade:
+        o = option_trade
+        C.append({'title': 'Option buying plan', 'text': 'BUY %.0f %s (delta %+.2f, IV %.1f%%) at about %.2f. Exit premium: SL %.2f (-%d%%), TP1 %.2f, TP2 %.2f - these are Black-Scholes values of the option when the underlying reaches the SL / TP1 / TP2 above, with IV held constant and a quarter-day of decay.%s%s' % (
+            o['strike'], o['type'], o['delta'], o['iv'], o['entry'], o['sl'], o['riskPct'] or 0, o['tp1'], o['tp2'],
+            (' One lot costs %.0f and risks about %.0f.' % (o['costPerLot'], o['maxLossPerLot'])) if o['costPerLot'] else '',
+            ' IV is rich versus realised, so a spread is usually the better way to express this view.' if (iv_rv and iv_rv > 1.25) else (' With under 2 days to expiry, decay is brutal - take profit quickly.' if dte < 2 else ''))})
+    for s_ in structures:
+        C.append({'title': s_['name'] + ' (defined risk)', 'text': '%s. Net credit %.2f (max profit %.2f, max loss %.2f per lot)%s. Entry: sell for at least %.2f. SL: buy back if the spread value reaches %.2f (loses one credit). TP1: buy back at %.2f (50%% captured), TP2: %.2f (75%%). Also exit if the underlying closes through the wall. Break-even %s.' % (
+            s_['legs'], s_['credit'], s_['maxProfit'], s_['maxLoss'], (', probability of profit about %d%%' % s_['pop']) if s_['pop'] else '', s_['entry'], s_['sl'], s_['tp1'], s_['tp2'], s_['be'])})
+    C.append({'title': 'Risks', 'text': 'OI walls are not guarantees: heavy OI can be hedged long positions rather than short writing, and walls shift intraday. IV changes (events, expiry) move option prices independently of the underlying. Expiry-day gamma is extreme. Black-Scholes premium targets ignore skew and bid-ask spread; check live quotes before ordering.'})
+    C.append({'title': 'Method & data', 'text': 'Chain source: %s; %d strikes around spot. Max pain, PCR, walls and skew are computed from this snapshot; bias is a weighted sum of PCR, max-pain pull, wall asymmetry, skew, OI change and the 1h trend. Educational model, not financial advice.' % (ch['source'], len(rows))})
+    table = []
+    for r in rows:
+        table.append({'strike': r['strike'], 'atm': r is atm, 'ceOI': r['ceOI'], 'peOI': r['peOI'], 'ceChg': r['ceChg'], 'peChg': r['peChg'], 'ceIV': r['ceIV'], 'peIV': r['peIV'], 'ceLTP': r['ceLTP'], 'peLTP': r['peLTP'],
+                      'resWall': any(w['strike'] == r['strike'] for w in walls_res[:1]), 'supWall': any(w['strike'] == r['strike'] for w in walls_sup[:1]), 'maxPain': r['strike'] == max_pain})
+    decision = '%s - %s' % (bias, ('range %.0f - %.0f between the OI walls' % (walls_sup[0]['strike'], walls_res[0]['strike'])) if (bias == 'RANGE-BOUND' and walls_sup and walls_res) else
+                            ('%s %.2f, SL %.2f' % (p0['side'], p0['entry'], p0['sl'])))
+    return {'decision': decision, 'bias': bias, 'score': round(score, 2), 'components': comps, 'spot': r2(spot), 'expiry': expiry, 'dte': round(dte, 1), 'atm': atm['strike'], 'atmIV': round(atm_iv, 1),
+            'straddle': r2(straddle), 'expMove': r2(exp_move), 'rangeLo': r2(spot - exp_move), 'rangeHi': r2(spot + exp_move), 'pcr': round(pcr, 2) if pcr is not None else None, 'pcrVol': round(pcr_v, 2) if pcr_v else None,
+            'maxPain': max_pain, 'wallsRes': walls_res, 'wallsSup': walls_sup, 'skew': round(skew, 1) if skew is not None else None, 'rv': round(rv, 1) if rv else None, 'ivRv': round(iv_rv, 2) if iv_rv else None,
+            'lot': lot, 'source': ch['source'], 'hasChg': has_chg, 'expiries': ch['expiries'], 'table': table, 'plans': plans, 'optionTrade': option_trade, 'structures': structures, 'comments': C}
+
+def _dash_optionchain(tv, which=0):
+    ch = _oc_load(tv, which)
+    if ch.get('error'):
+        return ch
+    d1 = _dash_candles(tv, '1d'); h1 = _dash_candles(tv, '1h')
+    return _oc_analyse(tv, ch, d1, h1)
+
+@app.route('/api/dashboard/optionchain', methods=['GET'])
+@login_required
+def dashboard_optionchain():
+    import re as _re
+    tv = (request.args.get('tv') or '').strip().upper()
+    if not _re.fullmatch(_DASH_TV_SYM_RE, tv):
+        return jsonify({'success': False, 'error': 'Run Analyse first'}), 400
+    try:
+        which = 1 if (request.args.get('exp') == '1') else 0
+        r = _dash_optionchain(tv, which)
+    except Exception as e:
+        return jsonify({'success': False, 'error': 'Option chain analysis failed: ' + str(e)[:200]}), 500
+    if r.get('error'):
+        return jsonify({'success': False, 'error': r['error']}), 502
     r.update({'success': True, 'tvSymbol': tv})
     return jsonify(r)
 
@@ -26690,6 +27107,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <button class="mv-analyse-btn" id="mvGpBtn" type="button">Gap &amp; overnight</button>
             <span style="display:inline-flex;gap:4px;align-items:center"><button class="mv-analyse-btn" id="mvGsBtn" type="button">Gamma scalping</button>
               <input id="mvGsIv" type="number" min="3" max="300" step="0.1" placeholder="IV % (optional)" title="Implied volatility of the ATM straddle. Leave empty to use the live option chain (indices, when reachable) or a modelled value." style="width:118px;padding:6px 8px;border:1px solid #e6e1d6;border-radius:8px;font-size:12px"></span>
+            <span style="display:inline-flex;gap:4px;align-items:center"><button class="mv-analyse-btn" id="mvOcBtn" type="button">Option chain</button>
+              <select id="mvOcExp" title="Which expiry to analyse" style="padding:6px 8px;border:1px solid #e6e1d6;border-radius:8px;font-size:12px"><option value="0">Nearest expiry</option><option value="1">Next expiry</option></select></span>
             <button class="mv-analyse-btn" id="mvScBtn" type="button">Scalping</button>
             <button class="mv-analyse-btn" id="mvHfBtn" type="button">High frequency analysis</button>
             <span style="display:inline-flex;gap:4px;align-items:center;flex-wrap:wrap"><button class="mv-analyse-btn" id="mvPsBtn" type="button">Position size</button>
@@ -26716,6 +27135,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <div id="mvPaOut" style="margin-top:12px"></div>
           <div id="mvGpOut" style="margin-top:12px"></div>
           <div id="mvGsOut" style="margin-top:12px"></div>
+          <div id="mvOcOut" style="margin-top:12px"></div>
           <div id="mvScOut" style="margin-top:12px"></div>
           <div id="mvHfOut" style="margin-top:12px"></div>
           <div id="mvPsOut" style="margin-top:12px"></div>
@@ -26963,7 +27383,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       body.innerHTML = '<div class="mv-unavail">Analysing…</div>';
       if (free) {
         curTv = null; curPlan = null;
-        ['mvSymbolActions', 'mvQuantOut', 'mvPredOut', 'mvOverallOut', 'mvAlgoOut', 'mvSentOut', 'mvFlowOut', 'mvPlanOut', 'mvBtOut', 'mvSrOut', 'mvRsOut', 'mvMcOut', 'mvVfOut', 'mvSeOut', 'mvPaOut', 'mvGpOut', 'mvGsOut', 'mvScOut', 'mvHfOut', 'mvPsOut', 'mvPdfMsg'].forEach(function(id) { var e = document.getElementById(id); if (e) { e.style.display = id === 'mvSymbolActions' ? 'none' : ''; if (id !== 'mvSymbolActions') e.innerHTML = ''; } });
+        ['mvSymbolActions', 'mvQuantOut', 'mvPredOut', 'mvOverallOut', 'mvAlgoOut', 'mvSentOut', 'mvFlowOut', 'mvPlanOut', 'mvBtOut', 'mvSrOut', 'mvRsOut', 'mvMcOut', 'mvVfOut', 'mvSeOut', 'mvPaOut', 'mvGpOut', 'mvGsOut', 'mvOcOut', 'mvScOut', 'mvHfOut', 'mvPsOut', 'mvPdfMsg'].forEach(function(id) { var e = document.getElementById(id); if (e) { e.style.display = id === 'mvSymbolActions' ? 'none' : ''; if (id !== 'mvSymbolActions') e.innerHTML = ''; } });
       }
       resultCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       if (btn) btn.disabled = true;
@@ -27493,20 +27913,55 @@ HTML_PAGE = r"""<!DOCTYPE html>
         d.tiers.map(function(t) { return '<tr' + (t.riskPct === d.riskPct ? ' style="font-weight:700"' : '') + '><td>' + t.riskPct + '%</td><td>' + t.qty + '</td><td>' + t.lots + '</td><td>' + n2(t.margin) + '</td><td>' + n2(t.maxLoss) + '</td><td>' + esc(t.binding) + '</td></tr>'; }).join('') + '</tbody></table></div>';
       return h + '<div style="margin-top:10px">' + commentsHtml(d.comments) + '</div>';
     }
+    function renderOc(d) {
+      var col = d.bias === 'BULLISH' ? '#1a7f4b' : (d.bias === 'BEARISH' ? '#c0392b' : '#8a8474');
+      var w0 = function(a) { return a && a.length ? a[0].strike : '—'; };
+      var h = '<div class="mv-lbl" style="margin-bottom:6px">OPTION CHAIN — ' + esc(d.tvSymbol) + ' <span style="color:#8a8474;font-weight:400">(' + esc(d.source) + ')</span></div>' +
+        '<div style="font-size:19px;font-weight:700;color:' + col + '">' + esc(d.decision) + ' <span style="font-size:12px;font-weight:400;color:#5b5648">· score ' + (d.score >= 0 ? '+' : '') + n2(d.score, 2) + '</span></div>' +
+        '<div class="mv-sum-row" style="margin:8px 0;grid-template-columns:repeat(auto-fit,minmax(100px,1fr))">' +
+        sbox('SPOT', n2(d.spot)) + sbox('EXPIRY', esc(d.expiry) + ' <span style="font-size:10px;color:#8a8474">' + d.dte + 'd</span>') + sbox('ATM IV', n2(d.atmIV, 1) + '%') +
+        sbox('STRADDLE', n2(d.straddle) + ' <span style="font-size:10px;color:#8a8474">±' + n2(d.expMove, 0) + '</span>') + sbox('EXPECTED RANGE', n2(d.rangeLo, 0) + ' – ' + n2(d.rangeHi, 0)) +
+        sbox('PCR (OI)', d.pcr != null ? n2(d.pcr, 2) : '—') + sbox('MAX PAIN', d.maxPain != null ? n2(d.maxPain, 0) : '—') + sbox('SUPPORT WALL', w0(d.wallsSup), 'buy') + sbox('RESISTANCE WALL', w0(d.wallsRes), 'short') +
+        sbox('IV / REALISED', d.ivRv != null ? n2(d.ivRv, 2) + '×' : '—') + sbox('25Δ SKEW', d.skew != null ? (d.skew >= 0 ? '+' : '') + n2(d.skew, 1) : '—') + sbox('LOT', d.lot || '—') + '</div>' +
+        '<div class="mv-lbl" style="margin:10px 0 2px">UNDERLYING TRADE FROM THE OI WALLS (Entry / SL / TP)</div>' + planCards(d.plans);
+      if (d.optionTrade) {
+        var o = d.optionTrade;
+        h += '<div class="mv-lbl" style="margin:12px 0 2px">OPTION BUYING PLAN — BUY ' + n2(o.strike, 0) + ' ' + o.type + ' (delta ' + (o.delta >= 0 ? '+' : '') + o.delta + ', IV ' + o.iv + '%) · premium levels</div>' +
+          '<div class="mv-sum-row" style="margin:4px 0;grid-template-columns:repeat(auto-fit,minmax(105px,1fr))">' + sbox('ENTRY (premium)', n2(o.entry)) + sbox('STOP LOSS', n2(o.sl) + ' <span style="font-size:10px;color:#8a8474">-' + o.riskPct + '%</span>', 'short') +
+          sbox('TP1 (' + (o.rr1 != null ? n2(o.rr1, 1) : '—') + 'R)', n2(o.tp1), 'buy') + sbox('TP2 (' + (o.rr2 != null ? n2(o.rr2, 1) : '—') + 'R)', n2(o.tp2), 'buy') +
+          sbox('COST / LOT', o.costPerLot != null ? n2(o.costPerLot, 0) : '—') + sbox('MAX LOSS / LOT', o.maxLossPerLot != null ? n2(o.maxLossPerLot, 0) : '—', 'short') + '</div>';
+      }
+      (d.structures || []).forEach(function(s) {
+        h += '<div class="mv-lbl" style="margin:12px 0 2px">' + esc(s.name).toUpperCase() + ' (defined risk, credit) — ' + esc(s.legs) + '</div>' +
+          '<div class="mv-sum-row" style="margin:4px 0;grid-template-columns:repeat(auto-fit,minmax(105px,1fr))">' + sbox('ENTRY (credit)', n2(s.entry)) + sbox('STOP (buy back at)', n2(s.sl), 'short') +
+          sbox('TP1 (50%)', n2(s.tp1), 'buy') + sbox('TP2 (75%)', n2(s.tp2), 'buy') + sbox('MAX PROFIT / LOT', n2(s.maxProfit, 0), 'buy') + sbox('MAX LOSS / LOT', n2(s.maxLoss, 0), 'short') +
+          sbox('BREAK-EVEN', esc(String(s.be))) + sbox('PROB. OF PROFIT', s.pop != null ? s.pop + '%' : '—') + '</div>';
+      });
+      h += '<div class="mv-lbl" style="margin:12px 0 3px">CHAIN AROUND THE MONEY' + (d.hasChg ? '' : ' (OI change not available from this source)') + '</div><div class="mv-tf-table-wrap"><table class="mv-tf-table"><thead><tr><th>Call OI</th>' + (d.hasChg ? '<th>Δ OI</th>' : '') + '<th>Call IV</th><th>Call LTP</th><th>Strike</th><th>Put LTP</th><th>Put IV</th>' + (d.hasChg ? '<th>Δ OI</th>' : '') + '<th>Put OI</th></tr></thead><tbody>' +
+        d.table.map(function(r) {
+          var tag = (r.atm ? ' ATM' : '') + (r.maxPain ? ' MP' : '') + (r.resWall ? ' R' : '') + (r.supWall ? ' S' : '');
+          return '<tr' + (r.atm ? ' style="background:#f3f1ea;font-weight:700"' : '') + '><td' + (r.resWall ? ' class="mv-bias-bear"' : '') + '>' + r.ceOI.toLocaleString() + '</td>' + (d.hasChg ? '<td>' + (r.ceChg != null ? (r.ceChg >= 0 ? '+' : '') + r.ceChg.toLocaleString() : '—') + '</td>' : '') +
+            '<td>' + (r.ceIV ? n2(r.ceIV, 1) : '—') + '</td><td>' + n2(r.ceLTP) + '</td><td><b>' + n2(r.strike, 0) + '</b><span style="font-size:9px;color:#8a8474">' + tag + '</span></td><td>' + n2(r.peLTP) + '</td><td>' + (r.peIV ? n2(r.peIV, 1) : '—') + '</td>' +
+            (d.hasChg ? '<td>' + (r.peChg != null ? (r.peChg >= 0 ? '+' : '') + r.peChg.toLocaleString() : '—') + '</td>' : '') + '<td' + (r.supWall ? ' class="mv-bias-bull"' : '') + '>' + r.peOI.toLocaleString() + '</td></tr>';
+        }).join('') + '</tbody></table></div>';
+      h += '<div class="mv-lbl" style="margin:12px 0 3px">BIAS COMPONENTS</div><div class="mv-tf-table-wrap"><table class="mv-tf-table"><thead><tr><th>Factor</th><th>Score</th><th>Why</th></tr></thead><tbody>' +
+        d.components.map(function(c) { return '<tr><td>' + esc(c.name) + '</td><td class="' + (c.score > 0 ? 'mv-bias-bull' : (c.score < 0 ? 'mv-bias-bear' : '')) + '">' + (c.score >= 0 ? '+' : '') + c.score + '</td><td style="text-align:left">' + esc(c.why) + '</td></tr>'; }).join('') + '</tbody></table></div>';
+      return h + '<div style="margin-top:10px">' + commentsHtml(d.comments) + '</div>';
+    }
     function runExtra(kind, btn) {
-      var out = document.getElementById({ quant: 'mvQuantOut', pred: 'mvPredOut', overall: 'mvOverallOut', algo: 'mvAlgoOut', sent: 'mvSentOut', flow: 'mvFlowOut', plan: 'mvPlanOut', bt: 'mvBtOut', sr: 'mvSrOut', rs: 'mvRsOut', mc: 'mvMcOut', vf: 'mvVfOut', se: 'mvSeOut', pa: 'mvPaOut', gp: 'mvGpOut', gs: 'mvGsOut', sc: 'mvScOut', hf: 'mvHfOut', ps: 'mvPsOut' }[kind]);
+      var out = document.getElementById({ quant: 'mvQuantOut', pred: 'mvPredOut', overall: 'mvOverallOut', algo: 'mvAlgoOut', sent: 'mvSentOut', flow: 'mvFlowOut', plan: 'mvPlanOut', bt: 'mvBtOut', sr: 'mvSrOut', rs: 'mvRsOut', mc: 'mvMcOut', vf: 'mvVfOut', se: 'mvSeOut', pa: 'mvPaOut', gp: 'mvGpOut', gs: 'mvGsOut', oc: 'mvOcOut', sc: 'mvScOut', hf: 'mvHfOut', ps: 'mvPsOut' }[kind]);
       if (!curTv) { out.innerHTML = '<div class="mv-unavail">Run Analyse first.</div>'; return; }
-      out.innerHTML = '<div class="mv-unavail">' + ({ quant: 'Running quant analysis…', pred: 'Building predictions…', overall: 'Combining all analyses…', algo: 'Identifying the active algorithm…', sent: 'Reading sentiment (ratings, news, volatility)…', flow: 'Analysing order flow…', plan: 'Building the trade plan from every analysis…', bt: 'Replaying the plan over historical candles…', sr: 'Mapping support and resistance…', rs: 'Comparing with benchmarks…', mc: 'Simulating 3,000 price paths…', vf: 'Fitting the volatility model…', se: 'Computing seasonality…', pa: 'Scanning candlestick and chart patterns…', gp: 'Analysing gaps…', gs: 'Simulating delta-hedged straddles…', sc: 'Scanning 5m scalp setups and backtesting them…', hf: 'Measuring micro-structure on 1-minute bars…', ps: 'Sizing the position…' }[kind]) + ' (fetches 5 timeframes, can take ~20s)</div>';
+      out.innerHTML = '<div class="mv-unavail">' + ({ quant: 'Running quant analysis…', pred: 'Building predictions…', overall: 'Combining all analyses…', algo: 'Identifying the active algorithm…', sent: 'Reading sentiment (ratings, news, volatility)…', flow: 'Analysing order flow…', plan: 'Building the trade plan from every analysis…', bt: 'Replaying the plan over historical candles…', sr: 'Mapping support and resistance…', rs: 'Comparing with benchmarks…', mc: 'Simulating 3,000 price paths…', vf: 'Fitting the volatility model…', se: 'Computing seasonality…', pa: 'Scanning candlestick and chart patterns…', gp: 'Analysing gaps…', gs: 'Simulating delta-hedged straddles…', oc: 'Reading the option chain (OI, IV, max pain)…', sc: 'Scanning 5m scalp setups and backtesting them…', hf: 'Measuring micro-structure on 1-minute bars…', ps: 'Sizing the position…' }[kind]) + ' (fetches 5 timeframes, can take ~20s)</div>';
       if (kind === 'ps' && !(parseFloat(document.getElementById('mvPsCap').value) > 0)) { out.innerHTML = '<div class="mv-unavail">Enter your trading capital first.</div>'; return; }
       btn.disabled = true;
-      fetch('/api/dashboard/' + ({ quant: 'quant', pred: 'predict', overall: 'overall', algo: 'algo', sent: 'sentiment', flow: 'orderflow', plan: 'tradeplan', bt: 'backtest', sr: 'srmap', rs: 'relstrength', mc: 'mcone', vf: 'volforecast', se: 'seasonality', pa: 'patterns', gp: 'gaps', gs: 'gammascalp', sc: 'scalping', hf: 'hft', ps: 'possize' }[kind]) + '?tv=' + encodeURIComponent(curTv) +
-        (kind === 'ps' ? psQuery() : '') +
+      fetch('/api/dashboard/' + ({ quant: 'quant', pred: 'predict', overall: 'overall', algo: 'algo', sent: 'sentiment', flow: 'orderflow', plan: 'tradeplan', bt: 'backtest', sr: 'srmap', rs: 'relstrength', mc: 'mcone', vf: 'volforecast', se: 'seasonality', pa: 'patterns', gp: 'gaps', gs: 'gammascalp', oc: 'optionchain', sc: 'scalping', hf: 'hft', ps: 'possize' }[kind]) + '?tv=' + encodeURIComponent(curTv) +
+        (kind === 'ps' ? psQuery() : '') + (kind === 'oc' ? '&exp=' + encodeURIComponent(document.getElementById('mvOcExp').value) : '') +
         ((kind === 'gs' && document.getElementById('mvGsIv') && document.getElementById('mvGsIv').value) ? '&iv=' + encodeURIComponent(document.getElementById('mvGsIv').value) : '') +
         ((kind === 'mc' && curPlan && curPlan.side) ? '&side=' + curPlan.side + '&entry=' + curPlan.entry + '&sl=' + curPlan.sl + '&tp1=' + curPlan.tp1 + '&tp2=' + curPlan.tp2 : ''))
         .then(function(r) { return r.json(); }).then(function(d) {
           btn.disabled = false;
           if (!d || !d.success) { out.innerHTML = '<div class="mv-unavail">' + esc((d && d.error) || 'Failed') + '</div>'; return; }
-          out.innerHTML = ({ quant: renderQuant, pred: renderPred, algo: renderAlgo, sent: renderSent, flow: renderFlow, plan: renderPlan, bt: renderBt, sr: renderSr, rs: renderRs, mc: renderMc, vf: renderVf, se: renderSe, pa: renderPa, gp: renderGp, gs: renderGs, sc: renderSc, hf: renderHf, ps: renderPs, overall: renderOverall }[kind])(d);
+          out.innerHTML = ({ quant: renderQuant, pred: renderPred, algo: renderAlgo, sent: renderSent, flow: renderFlow, plan: renderPlan, bt: renderBt, sr: renderSr, rs: renderRs, mc: renderMc, vf: renderVf, se: renderSe, pa: renderPa, gp: renderGp, gs: renderGs, oc: renderOc, sc: renderSc, hf: renderHf, ps: renderPs, overall: renderOverall }[kind])(d);
         }).catch(function() { btn.disabled = false; out.innerHTML = '<div class="mv-unavail">Network error.</div>'; });
     }
     var qBtn = document.getElementById('mvQuantBtn'), pBtn = document.getElementById('mvPredBtn');
@@ -27521,7 +27976,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     if (fBtn) fBtn.addEventListener('click', function() { runExtra('flow', fBtn); });
     var plBtn = document.getElementById('mvPlanBtn'), pdfBtn = document.getElementById('mvPdfBtn');
     if (plBtn) plBtn.addEventListener('click', function() { runExtra('plan', plBtn); });
-    [['mvBtBtn', 'bt'], ['mvSrBtn', 'sr'], ['mvRsBtn', 'rs'], ['mvMcBtn', 'mc'], ['mvVfBtn', 'vf'], ['mvSeBtn', 'se'], ['mvPaBtn', 'pa'], ['mvGpBtn', 'gp'], ['mvGsBtn', 'gs'], ['mvScBtn', 'sc'], ['mvHfBtn', 'hf'], ['mvPsBtn', 'ps']].forEach(function(x) {
+    [['mvBtBtn', 'bt'], ['mvSrBtn', 'sr'], ['mvRsBtn', 'rs'], ['mvMcBtn', 'mc'], ['mvVfBtn', 'vf'], ['mvSeBtn', 'se'], ['mvPaBtn', 'pa'], ['mvGpBtn', 'gp'], ['mvGsBtn', 'gs'], ['mvOcBtn', 'oc'], ['mvScBtn', 'sc'], ['mvHfBtn', 'hf'], ['mvPsBtn', 'ps']].forEach(function(x) {
       var b = document.getElementById(x[0]);
       if (b) b.addEventListener('click', function() { runExtra(x[1], b); });
     });
