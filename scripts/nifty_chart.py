@@ -6583,7 +6583,7 @@ def _dash_report_pdf(tv):
         f_mc = ex.submit(_dash_mcone, tv); f_vf = ex.submit(_dash_volforecast, tv); f_se = ex.submit(_dash_seasonality, tv)
         f_pa = ex.submit(_dash_patterns, tv); f_gp = ex.submit(_dash_gaps, tv)
         f_gs = ex.submit(_dash_gammascalp, tv)
-        f_sc = ex.submit(_dash_scalping, tv); f_hf = ex.submit(_dash_hft, tv); f_oc = ex.submit(_dash_optionchain, tv); f_mp = ex.submit(_dash_manip, tv); f_ar = ex.submit(_dash_arb, tv); f_ev = ex.submit(_dash_events, tv); f_iv = ex.submit(_dash_ivsurf, tv)
+        f_sc = ex.submit(_dash_scalping, tv); f_hf = ex.submit(_dash_hft, tv); f_oc = ex.submit(_dash_optionchain, tv); f_mp = ex.submit(_dash_manip, tv); f_ar = ex.submit(_dash_arb, tv); f_ev = ex.submit(_dash_events, tv); f_iv = ex.submit(_dash_ivsurf, tv); f_mf = ex.submit(_dash_mprofile, tv); f_gx = ex.submit(_dash_gex, tv)
         mcr = f_mc.result(); vfr = f_vf.result(); ser = f_se.result(); par = f_pa.result(); gpr = f_gp.result()
         try: gsr = f_gs.result()
         except Exception: gsr = None
@@ -6603,6 +6603,11 @@ def _dash_report_pdf(tv):
         try: ivr_ = f_iv.result()
         except Exception: ivr_ = None
         if ivr_ and ivr_.get('error'): ivr_ = None
+        try: mfr = f_mf.result()
+        except Exception: mfr = None
+        try: gxr = f_gx.result()
+        except Exception: gxr = None
+        if gxr and gxr.get('error'): gxr = None
     if not any(out.values()):
         return None
     tp = _dash_tradeplan(tv, overall=ov, algo=al, sent=se, flow=fl)
@@ -6938,6 +6943,37 @@ def _dash_report_pdf(tv):
         for s_ in ivr_['structures']:
             pdf.para('%s: entry %s, SL %s, TP1 %s, TP2 %s' % (s_['legs'], _pf(s_['entry']), _pf(s_['sl']), _pf(s_['tp1']), _pf(s_['tp2'])), 8.6, label=s_['name'])
         for c in ivr_['comments']:
+            pdf.para(c['text'], 8.4, label=c['title'])
+
+    # 25) market profile & volume flow
+    if mfr:
+        pdf.heading('25. Market profile & volume flow')
+        pdf.para(mfr['decision'], 9.2, colr('BULL' if mfr['bias'] == 'BULLISH' else ('BEAR' if mfr['bias'] == 'BEARISH' else 'X')), bold=True)
+        pdf.kv([('Last', _pf(mfr['last'])), ('POC', _pf(mfr['ref']['poc'])), ('Value high', _pf(mfr['ref']['vah'])), ('Value low', _pf(mfr['ref']['val'])), ('ATR (15m)', _pf(mfr['atr15'])),
+                ('Buying share', ('%s%%' % mfr['delta']['buyPct']) if mfr['delta']['buyPct'] is not None else '-'), ('Volume source', mfr['volumeSource'][:30])], 8.8)
+        pdf.mono('%-11s %10s %10s %10s %10s %10s %6s' % ('Date', 'POC', 'Value low', 'Value high', 'High', 'Low', 'Buy%'),
+                 ['%-11s %10s %10s %10s %10s %10s %6s' % (x_['date'], _pf(x_['poc']), _pf(x_['val']), _pf(x_['vah']), _pf(x_['high']), _pf(x_['low']), x_['buyPct'] if x_['buyPct'] is not None else '-') for x_ in mfr['sessions']], 7)
+        pdf.mono('%-26s %6s %6s  %s' % ('Factor', 'Score', 'Wt', 'Reading'), ['%-26s %+6.2f %6.1f  %s' % (x_['name'][:26], x_['score'], x_['w'], x_['why'][:62]) for x_ in mfr['components']], 6.6)
+        plan_rows(mfr['plans'])
+        for c in mfr['comments']:
+            pdf.para(c['text'], 8.4, label=c['title'])
+
+    # 26) GEX
+    if gxr:
+        pdf.heading('26. GEX - dealer gamma exposure')
+        pdf.para(gxr['decision'], 9.2, colr('BULL' if gxr['regime'] == 'LONG GAMMA' else 'BEAR'), bold=True)
+        pdf.kv([('Spot', _pf(gxr['spot'])), ('Expiry', '%s (%.1f d)' % (gxr['expiry'], gxr['dte'])), ('Net GEX (cr/1%)', '%.1f' % gxr['netGex']), ('Gamma flip', _pf(gxr['flip']) if gxr['flip'] else 'none within 6%'),
+                ('Call wall', str(gxr['callWall']) if gxr['callWall'] else '-'), ('Put wall', str(gxr['putWall']) if gxr['putWall'] else '-'), ('Magnet', str(gxr['magnet']))], 8.8)
+        near_ = [s_ for s_ in gxr['strikes'] if abs(s_['strike'] - gxr['spot']) <= 8 * (gxr['strikes'][1]['strike'] - gxr['strikes'][0]['strike'])]
+        pdf.mono('%-9s %11s %11s %11s' % ('Strike', 'Call GEX', 'Put GEX', 'Net (cr)'), ['%-9.0f %11.1f %11.1f %+11.1f' % (s_['strike'], s_['call'], s_['put'], s_['net']) for s_ in reversed(near_)], 7)
+        pdf.mono('%-8s %10s %-8s %14s' % ('Move', 'Spot', 'Dealers', 'Notional (cr)'), ['%+7.1f%% %10s %-8s %14.1f' % (l_['move'], _pf(l_['spot']), l_['action'], abs(l_['flowCr'])) for l_ in gxr['ladder']], 7)
+        plan_rows(gxr['plans'])
+        if gxr['optionTrade']:
+            o = gxr['optionTrade']
+            pdf.para('BUY %.0f %s: entry %s, SL %s, TP1 %s, TP2 %s (premium)' % (o['strike'], o['type'], _pf(o['entry']), _pf(o['sl']), _pf(o['tp1']), _pf(o['tp2'])), 8.6, label='Option buying plan')
+        for s_ in gxr['structures']:
+            pdf.para('%s: entry credit %s, SL (buy back) %s, TP1 %s, TP2 %s' % (s_['legs'], _pf(s_['entry']), _pf(s_['sl']), _pf(s_['tp1']), _pf(s_['tp2'])), 8.6, label=s_['name'])
+        for c in gxr['comments']:
             pdf.para(c['text'], 8.4, label=c['title'])
 
     pdf.space(8)
@@ -10070,7 +10106,7 @@ def dashboard_events():
     return jsonify(r)
 
 # ---------------- persistent option-chain snapshots (for OI build-up and IV history) ----------------
-_OIH = {'snaps': {}, 'iv': {}}
+_OIH = {'snaps': {}, 'iv': {}, 'fut': {}}
 _OIH_LOCK = _threading.Lock()
 _OIH_WATCH = {}
 _OIH_STARTED = [False]
@@ -10085,7 +10121,7 @@ def _oih_load():
         with open(_oih_path(), 'r', encoding='utf-8') as fh:
             d = _j.load(fh)
         if isinstance(d, dict):
-            _OIH['snaps'] = d.get('snaps') or {}; _OIH['iv'] = d.get('iv') or {}
+            _OIH['snaps'] = d.get('snaps') or {}; _OIH['iv'] = d.get('iv') or {}; _OIH['fut'] = d.get('fut') or {}
     except Exception:
         pass
 
@@ -10134,6 +10170,10 @@ def _oih_loop():
                     continue
                 try:
                     _oih_snapshot(tv, min_gap=270)
+                except Exception:
+                    pass
+                try:
+                    _foi_snapshot(tv, min_gap=270)
                 except Exception:
                     pass
         except Exception:
@@ -10488,6 +10528,626 @@ def dashboard_oiflow():
         r = _dash_oiflow(tv)
     except Exception as e:
         return jsonify({'success': False, 'error': 'OI flow analysis failed: ' + str(e)[:200]}), 500
+    if r.get('error'):
+        return jsonify({'success': False, 'error': r['error']}), 502
+    r.update({'success': True, 'tvSymbol': tv})
+    return jsonify(r)
+
+# --- Symbol tab: Market profile & volume flow (volume profile, delta / CVD / absorption, futures basis & OI flow). ---
+def _vp_nice(x):
+    if x <= 0:
+        return 1.0
+    e = math.floor(math.log10(x)); f = x / 10 ** e
+    m = 1 if f < 1.5 else (2 if f < 3.5 else (5 if f < 7.5 else 10))
+    return m * 10 ** e
+
+def _vp_build(bars, bw, lo0, nb, use_vol=True):
+    vol = [0.0] * nb
+    for c in bars:
+        v = float(c.get('_v') or 0) if use_vol else 1.0
+        if v <= 0:
+            continue
+        i0 = max(0, min(nb - 1, int((max(c['low'], lo0) - lo0) // bw)))
+        i1 = max(0, min(nb - 1, int((min(c['high'], lo0 + nb * bw) - lo0) // bw)))
+        if i1 < i0:
+            i1 = i0
+        w = v / (i1 - i0 + 1)
+        for i in range(i0, i1 + 1):
+            vol[i] += w
+    return vol
+
+def _vp_value_area(vol, pct=0.70):
+    n = len(vol); tot = sum(vol)
+    if tot <= 0:
+        return 0, 0, 0
+    poc = max(range(n), key=lambda i: vol[i]); lo = hi = poc; acc = vol[poc]
+    while acc < pct * tot:
+        up = (vol[hi + 1] if hi + 1 < n else 0) + (vol[hi + 2] if hi + 2 < n else 0)
+        dn = (vol[lo - 1] if lo - 1 >= 0 else 0) + (vol[lo - 2] if lo - 2 >= 0 else 0)
+        if up == 0 and dn == 0:
+            break
+        if up >= dn:
+            for _ in range(2):
+                if hi + 1 < n: hi += 1; acc += vol[hi]
+        else:
+            for _ in range(2):
+                if lo - 1 >= 0: lo -= 1; acc += vol[lo]
+    return poc, lo, hi
+
+def _vp_nodes(vol):
+    n = len(vol)
+    sm = [(vol[max(0, i - 1)] + vol[i] + vol[min(n - 1, i + 1)]) / 3.0 for i in range(n)]
+    nz = [i for i in range(n) if vol[i] > 0]
+    if not nz:
+        return [], []
+    mean = sum(sm[nz[0]:nz[-1] + 1]) / (nz[-1] - nz[0] + 1)
+    hv, lv = [], []
+    for i in range(nz[0] + 1, nz[-1]):
+        if sm[i] >= sm[i - 1] and sm[i] >= sm[i + 1] and sm[i] >= 1.2 * mean:
+            hv.append((sm[i], i))
+        if sm[i] <= sm[i - 1] and sm[i] <= sm[i + 1] and sm[i] <= 0.6 * mean:
+            lv.append((sm[i], i))
+    hv.sort(reverse=True); lv.sort()
+    return [i for _, i in hv[:4]], [i for _, i in lv[:3]]
+
+def _vf_prep(cd, vm):
+    out = []
+    for c in cd:
+        v = _cvol(c, vm); h, l = c['high'], c['low']
+        clv = ((c['close'] - l) - (h - c['close'])) / (h - l) if h > l else 0.0
+        out.append(dict(c, _v=v, _d=v * clv, _clv=clv))
+    return out
+
+def _vf_dayfn(tv):
+    return _ist_date if tv.startswith(('NSE:', 'BSE:')) else (lambda t: int(t // 86400))
+
+def _vf_sessions(bars, dfn):
+    by = {}
+    for c in bars:
+        by.setdefault(dfn(c['time']), []).append(c)
+    ds = sorted(by)
+    med = sorted(len(by[d]) for d in ds)[len(ds) // 2]
+    return [{'date': d, 'bars': by[d], 'complete': len(by[d]) >= 0.8 * med} for d in ds], med
+
+def _vf_mkplan(sg, label, entry, sl, tp1, tp2, active, etype, trigger, a15):
+    dist = (entry - sl) * sg
+    if dist < 0.5 * a15:
+        sl = entry - sg * 0.5 * a15; dist = 0.5 * a15
+    if (tp1 - entry) * sg < 0.8 * dist:
+        tp1 = entry + sg * dist
+    if (tp2 - tp1) * sg < 0.4 * dist:
+        tp2 = tp1 + sg * dist
+    r2 = lambda v: round(v, 2)
+    return {'side': 'LONG' if sg > 0 else 'SHORT', 'label': label, 'active': bool(active), 'kind': 'signal' if active else 'conditional', 'entryType': etype,
+            'entry': r2(entry), 'sl': r2(sl), 'tp1': r2(tp1), 'tp2': r2(tp2), 'risk': r2(dist), 'riskBps': round(dist / entry * 1e4, 1),
+            'rr1': r2(abs(tp1 - entry) / dist), 'rr2': r2(abs(tp2 - entry) / dist), 'trigger': trigger}
+
+def _foi_snapshot(tv, min_gap=120):
+    fs = _fut_sym(tv)
+    if not fs:
+        return None
+    cur = _tv_scan_fields(fs, ['close', 'open_interest', 'volume'])
+    oi, px = cur.get('open_interest'), cur.get('close')
+    if not oi or not px:
+        return None
+    now = _zd_time.time()
+    with _OIH_LOCK:
+        lst = _OIH.setdefault('fut', {}).setdefault(fs, [])
+        if lst and now - lst[-1]['t'] < min_gap:
+            return lst[-1]
+        s = {'t': now, 'oi': float(oi), 'px': float(px), 'v': float(cur.get('volume') or 0)}
+        lst.append(s)
+        _OIH['fut'][fs] = [x for x in lst if x['t'] >= now - 4 * 86400][-600:]
+        _oih_save()
+    return s
+
+def _vf_futures(tv, spot5, fut5, last_px):
+    """Futures basis (vs cost of carry) and futures OI x price flow."""
+    fs = _fut_sym(tv)
+    if not fs:
+        return None
+    res = {'symbol': fs}
+    # ---- basis ----
+    sm = {c['time']: c['close'] for c in spot5 if 33300 <= c['time'] % 86400 < 55800}
+    pairs = [(c['time'], c['close'] - sm[c['time']], sm[c['time']]) for c in fut5 if c['time'] in sm and sm[c['time']] > 0]
+    if len(pairs) >= 30:
+        bas = [p[1] for p in pairs]; spt = pairs[-1][2]
+        _e, T = _arb_monthly_expiry()
+        fair = spt * 0.065 * T / 365.0
+        cur = bas[-1]; k = min(12, len(bas) - 1)
+        base_mean = sum(bas[-k - 1:-1]) / k
+        pct = sum(1 for b in bas if b <= cur) / len(bas) * 100
+        res['basis'] = {'pts': round(cur, 2), 'bps': round(cur / spt * 1e4, 1), 'fair': round(fair, 2), 'dev': round(cur - fair, 2), 'devBps': round((cur - fair) / spt * 1e4, 1), 'chg': round(cur - base_mean, 2),
+                        'pct': round(pct), 'min': round(min(bas), 2), 'max': round(max(bas), 2), 'daysToExp': round(T, 1), 'trend': 'EXPANDING' if cur - base_mean > 0.15 * max(abs(fair), 1e-9) and cur - base_mean > 0 else ('CONTRACTING' if cur - base_mean < -0.15 * max(abs(fair), 1e-9) and cur - base_mean < 0 else 'STABLE')}
+    # ---- OI ----
+    cur = _tv_scan_fields(fs, ['close', 'volume', 'open_interest'])
+    oi = cur.get('open_interest')
+    if oi:
+        res['oi'] = int(oi); res['volume'] = int(cur.get('volume') or 0)
+        res['turnover'] = round(res['volume'] / oi * 100, 1) if oi else None
+        try:
+            nxt = _tv_scan_fields(fs.replace('1!', '2!'), ['open_interest']).get('open_interest')
+            if nxt:
+                res['nextOI'] = int(nxt); res['rollPct'] = round(nxt / (nxt + oi) * 100, 1)
+        except Exception:
+            pass
+        now = _zd_time.time(); today = _tg_now_ist().strftime('%Y-%m-%d')
+        with _OIH_LOCK:
+            snaps = list((_OIH.get('fut') or {}).get(fs) or [])
+        # drop everything before a contract roll (abrupt OI jump between neighbouring snapshots)
+        for j in range(len(snaps) - 1, 0, -1):
+            if snaps[j - 1]['oi'] > 0 and abs(math.log(max(snaps[j]['oi'], 1) / snaps[j - 1]['oi'])) > 0.30:
+                snaps = snaps[j:]; break
+        def at_or_before(ts):
+            c = [s for s in snaps if s['t'] <= ts]
+            return c[-1] if c else None
+        wins = []
+        def add(label, s0):
+            if not s0 or now - s0['t'] < 240:
+                return
+            d_oi = oi - s0['oi']; d_px = float(cur.get('close') or last_px) - s0['px']
+            oi_pct = d_oi / s0['oi'] * 100 if s0['oi'] else 0.0; px_pct = d_px / s0['px'] * 100 if s0['px'] else 0.0
+            if abs(oi_pct) < 0.2 or abs(px_pct) < 0.05:
+                lab = 'no clear build-up'; sg = 0
+            elif d_oi > 0 and d_px > 0: lab, sg = 'long build-up', 1
+            elif d_oi > 0 and d_px < 0: lab, sg = 'short build-up', -1
+            elif d_oi < 0 and d_px > 0: lab, sg = 'short covering', 1
+            else: lab, sg = 'long unwinding', -1
+            wins.append({'label': label, 'oiChg': int(d_oi), 'oiPct': round(oi_pct, 2), 'pxPct': round(px_pct, 2), 'read': lab, 'dir': sg, 'minutes': round((now - s0['t']) / 60)})
+        day0 = [s for s in snaps if datetime.utcfromtimestamp(s['t'] + 19800).strftime('%Y-%m-%d') == today]
+        add('Since first snapshot today', day0[0] if day0 else None)
+        s30 = at_or_before(now - 1800)
+        if s30 and (not day0 or s30['t'] != day0[0]['t']):
+            add('Last ~30 minutes', s30)
+        prev = [s for s in snaps if datetime.utcfromtimestamp(s['t'] + 19800).strftime('%Y-%m-%d') < today]
+        if prev:
+            add('Since last stored session', prev[-1])
+        res['windows'] = wins; res['snapshots'] = len(snaps)
+    return res if ('basis' in res or 'oi' in res) else None
+
+def _dash_mprofile(tv):
+    dfn = _vf_dayfn(tv)
+    c5 = _dash_candles(tv, '5m'); c15 = _dash_candles(tv, '15m')
+    if not c5 or len(c5) < 100 or not c15 or len(c15) < 60:
+        return None
+    _oih_watch(tv)
+    fs = _fut_sym(tv)
+    f5 = _dash_candles(fs, '5m') if fs else []
+    vm5 = {c['time']: c['volume'] for c in f5} if f5 else {}
+    f15 = _dash_candles(fs, '15m') if fs else []
+    vm15 = {c['time']: c['volume'] for c in f15} if f15 else {}
+    b5 = _vf_prep(c5, vm5); b15 = _vf_prep(c15, vm15)
+    tot_v = sum(b['_v'] for b in b5)
+    use_vol = tot_v > 0
+    vsrc = 'futures volume (index has none)' if (use_vol and not sum(float(c.get('volume') or 0) for c in c5) and vm5) else ('traded volume' if use_vol else 'time-at-price (no volume in feed)')
+    try:
+        _foi_snapshot(tv, 90)
+    except Exception:
+        pass
+    last = b5[-1]['close']
+    a15 = _bt_atr_series(c15)[-1] or (last * 0.002)
+    r2 = lambda v: round(v, 2)
+    # ---- composite profile (15m bars across all sessions available) ----
+    lo_c = min(c['low'] for c in b15); hi_c = max(c['high'] for c in b15)
+    bw = _vp_nice((hi_c - lo_c) / 40.0); lo0 = math.floor(lo_c / bw) * bw; nb = int(math.ceil((hi_c - lo0) / bw)) + 1
+    vol = _vp_build(b15, bw, lo0, nb, use_vol)
+    poc_i, va_lo, va_hi = _vp_value_area(vol)
+    hv_i, lv_i = _vp_nodes(vol)
+    comp = {'poc': r2(lo0 + (poc_i + 0.5) * bw), 'val': r2(lo0 + va_lo * bw), 'vah': r2(lo0 + (va_hi + 1) * bw), 'bw': bw, 'hvn': [r2(lo0 + (i + 0.5) * bw) for i in hv_i if abs(i - poc_i) > 1], 'lvn': [r2(lo0 + (i + 0.5) * bw) for i in lv_i]}
+    mx = max(vol) or 1.0
+    rows = [[r2(lo0 + (i + 0.5) * bw), round(vol[i] / mx, 3), 1 if va_lo <= i <= va_hi else 0] for i in range(nb)]
+    # ---- per-session profiles (5m bars) ----
+    sess, med = _vf_sessions(b5, dfn)
+    sess = sess[-5:]
+    srows = []
+    for s in sess:
+        b = s['bars']
+        if len(b) < 6:
+            continue
+        lo_s = min(c['low'] for c in b); hi_s = max(c['high'] for c in b)
+        sbw = _vp_nice(max(hi_s - lo_s, last * 0.001) / 24.0); slo = math.floor(lo_s / sbw) * sbw; snb = int(math.ceil((hi_s - slo) / sbw)) + 1
+        sv = _vp_build(b, sbw, slo, snb, use_vol); p_i, v_lo, v_hi = _vp_value_area(sv)
+        ib = b[:12]; sd = sum(c['_d'] for c in b); sv_t = sum(c['_v'] for c in b)
+        srows.append({'date': datetime.utcfromtimestamp(b[0]['time']).strftime('%Y-%m-%d'), 'bars': len(b), 'complete': s['complete'], 'open': r2(b[0]['open']), 'high': r2(hi_s), 'low': r2(lo_s), 'close': r2(b[-1]['close']),
+                      'poc': r2(slo + (p_i + 0.5) * sbw), 'val': r2(slo + v_lo * sbw), 'vah': r2(slo + (v_hi + 1) * sbw), 'ibHigh': r2(max(c['high'] for c in ib)), 'ibLow': r2(min(c['low'] for c in ib)), 'ibDone': len(b) >= 12,
+                      'buyPct': round(50 + 50 * sd / sv_t, 1) if sv_t > 0 else None, 'volume': int(sv_t), 'time0': b[0]['time']})
+    if not srows:
+        return None
+    today, prev = srows[-1], (srows[-2] if len(srows) >= 2 else None)
+    ref = today if today['bars'] >= 10 else (prev or today)
+    # ---- today vs previous value ----
+    rel = None
+    if prev and today is not prev:
+        if today['val'] > prev['vah']: mig = 'HIGHER'
+        elif today['vah'] < prev['val']: mig = 'LOWER'
+        elif today['poc'] > prev['poc'] + 0.1 * (prev['vah'] - prev['val']) and today['val'] >= prev['val']: mig = 'OVERLAPPING-HIGHER'
+        elif today['poc'] < prev['poc'] - 0.1 * (prev['vah'] - prev['val']) and today['vah'] <= prev['vah']: mig = 'OVERLAPPING-LOWER'
+        else: mig = 'UNCHANGED'
+        o = today['open']
+        open_loc = 'ABOVE' if o > prev['vah'] else ('BELOW' if o < prev['val'] else 'INSIDE')
+        rule80 = None
+        if open_loc != 'INSIDE':
+            tb = [c for c in b15 if dfn(c['time']) == dfn(sess[-1]['bars'][0]['time'])]
+            for j in range(1, len(tb)):
+                if prev['val'] <= tb[j]['close'] <= prev['vah'] and prev['val'] <= tb[j - 1]['close'] <= prev['vah']:
+                    rule80 = True; break
+        rel = {'migration': mig, 'openLoc': open_loc, 'rule80': bool(rule80), 'prevVah': prev['vah'], 'prevVal': prev['val'], 'prevPoc': prev['poc']}
+    # ---- initial balance / day type ----
+    day_type = None
+    if today['ibDone']:
+        ibr = today['ibHigh'] - today['ibLow']; dr = today['high'] - today['low']
+        ext_up = today['high'] > today['ibHigh'] + 0.1 * ibr; ext_dn = today['low'] < today['ibLow'] - 0.1 * ibr
+        loc = (today['close'] - today['low']) / dr if dr > 0 else 0.5
+        if dr >= 2.0 * ibr and (loc > 0.8 or loc < 0.2): dt = 'TREND DAY'
+        elif ext_up and ext_dn: dt = 'NEUTRAL (both sides of the IB tested)'
+        elif ext_up or ext_dn: dt = 'NORMAL VARIATION (one-sided IB extension)'
+        else: dt = 'NORMAL / BALANCED (inside the opening range)'
+        day_type = {'label': dt, 'ibRange': r2(ibr), 'dayRange': r2(dr), 'extUp': ext_up, 'extDn': ext_dn}
+    # ---- delta / CVD ----
+    cvd = []; acc = 0.0
+    for c in b5:
+        acc += c['_d']; cvd.append(acc)
+    td = sess[-1]['bars']; t0 = len(b5) - len(td)
+    sess_cvd = []; a2 = 0.0
+    for c in td:
+        a2 += c['_d']; sess_cvd.append(a2)
+    k = min(12, len(td) - 1)
+    absd = sum(abs(c['_d']) for c in td[-k:]) or 1.0
+    cvd_slope = (sess_cvd[-1] - sess_cvd[-1 - k]) / absd if k > 0 else 0.0
+    div = None
+    W = min(40, len(b5) - 1)
+    if use_vol and W >= 20:
+        win = b5[-W:]; cw = cvd[-W:]; half = W // 2
+        i1 = max(range(half), key=lambda i: win[i]['high']); i2 = max(range(half, W), key=lambda i: win[i]['high'])
+        j1 = min(range(half), key=lambda i: win[i]['low']); j2 = min(range(half, W), key=lambda i: win[i]['low'])
+        tol = 0.10 * (sum(abs(c['_d']) for c in win) or 1.0)
+        if win[i2]['high'] > win[i1]['high'] and cw[i2] < cw[i1] - tol and i2 >= W - 12:
+            div = {'type': 'BEARISH', 'text': 'Price made a higher high (%.2f vs %.2f) but cumulative delta is lower - buyers are not following the new high.' % (win[i2]['high'], win[i1]['high'])}
+        elif win[j2]['low'] < win[j1]['low'] and cw[j2] > cw[j1] + tol and j2 >= W - 12:
+            div = {'type': 'BULLISH', 'text': 'Price made a lower low (%.2f vs %.2f) but cumulative delta is higher - sellers are not following the new low.' % (win[j2]['low'], win[j1]['low'])}
+    # ---- absorption / climax (last 60 bars) ----
+    absb = []
+    for i in range(max(30, len(b5) - 60), len(b5)):
+        c = b5[i]; rng = c['high'] - c['low']
+        base = sorted(x['_v'] for x in b5[i - 30:i]); mv = base[len(base) // 2] if base else 0
+        if rng <= 0 or mv <= 0 or c['_v'] < 1.8 * mv:
+            continue
+        rv = c['_v'] / mv; body = abs(c['close'] - c['open']) / rng
+        lows = min(x['low'] for x in b5[i - 12:i]); highs = max(x['high'] for x in b5[i - 12:i])
+        loc = (c['close'] - c['low']) / rng
+        tstr = datetime.utcfromtimestamp(c['time']).strftime('%d %b %H:%M')
+        if c['low'] <= lows and loc >= 0.5 and (body <= 0.45 or rng <= 0.8 * a15):
+            absb.append({'type': 'BULLISH', 'time': tstr, 'price': r2(c['low']), 'rv': round(rv, 1), 'text': 'heavy volume (%.1fx) at a 12-bar low, bar closed in the upper half - selling absorbed by buyers' % rv, 'idx': i})
+        elif c['high'] >= highs and loc <= 0.5 and (body <= 0.45 or rng <= 0.8 * a15):
+            absb.append({'type': 'BEARISH', 'time': tstr, 'price': r2(c['high']), 'rv': round(rv, 1), 'text': 'heavy volume (%.1fx) at a 12-bar high, bar closed in the lower half - buying absorbed by sellers' % rv, 'idx': i})
+        elif rv >= 3.0 and rng >= 1.3 * a15 * 0.5 and (c['low'] <= lows or c['high'] >= highs):
+            absb.append({'type': 'CLIMAX', 'time': tstr, 'price': r2(c['high'] if c['high'] >= highs else c['low']), 'rv': round(rv, 1), 'text': 'volume climax (%.1fx) at an extreme - often marks exhaustion; wait for the next bar' % rv, 'idx': i})
+    recent_abs = [a for a in absb if a['idx'] >= len(b5) - 24]
+    abs_score = 0.0
+    for a in recent_abs[-2:]:
+        abs_score += 0.7 if a['type'] == 'BULLISH' else (-0.7 if a['type'] == 'BEARISH' else 0.0)
+    abs_score = max(-1.0, min(1.0, abs_score))
+    # ---- does the delta read predict the next bars on this sample? ----
+    edge = None
+    if use_vol:
+        xs, ys = [], []
+        kk = 6
+        for i in range(kk, len(b5) - kk, 3):
+            if dfn(b5[i - kk + 1]['time']) != dfn(b5[i + kk]['time']):
+                continue
+            sv_ = sum(x['_v'] for x in b5[i - kk + 1:i + 1])
+            if sv_ <= 0:
+                continue
+            xs.append(sum(x['_d'] for x in b5[i - kk + 1:i + 1]) / sv_); ys.append(b5[i + kk]['close'] / b5[i]['close'] - 1)
+        if len(xs) >= 25:
+            mx_, my_ = sum(xs) / len(xs), sum(ys) / len(ys)
+            sxx = sum((x - mx_) ** 2 for x in xs); syy = sum((y - my_) ** 2 for y in ys)
+            r = (sum((x - mx_) * (y - my_) for x, y in zip(xs, ys)) / math.sqrt(sxx * syy)) if sxx > 0 and syy > 0 else 0.0
+            sig = [(x, y) for x, y in zip(xs, ys) if abs(x) >= 0.25]
+            hit = (sum(1 for x, y in sig if x * y > 0) / len(sig) * 100) if len(sig) >= 8 else None
+            edge = {'n': len(xs), 'corr': round(r, 2), 'signals': len(sig), 'hit': round(hit) if hit is not None else None, 'significant': abs(r) > 2.0 / math.sqrt(len(xs)), 'sign': 'follows' if r > 0 else 'fades'}
+    # ---- futures: basis and OI flow ----
+    fut = None
+    try:
+        fut = _vf_futures(tv, c5, f5, last) if fs and f5 else None
+    except Exception:
+        fut = None
+    # ---- bias score ----
+    comps = []
+    def add(name, v, w, why):
+        comps.append({'name': name, 'score': round(v, 2), 'w': w, 'why': why})
+    rng_v = max(ref['vah'] - ref['val'], 1e-9)
+    if last > ref['vah']:
+        v = 0.8 + (0.2 if (rel and rel['migration'] in ('HIGHER', 'OVERLAPPING-HIGHER')) else 0.0); why = 'price %.2f is above value-area high %.2f (accepted above value)' % (last, ref['vah'])
+    elif last < ref['val']:
+        v = -0.8 - (0.2 if (rel and rel['migration'] in ('LOWER', 'OVERLAPPING-LOWER')) else 0.0); why = 'price %.2f is below value-area low %.2f (accepted below value)' % (last, ref['val'])
+    else:
+        v = max(-0.4, min(0.4, (last - ref['poc']) / rng_v * 1.0)); why = 'price is inside value (%.2f-%.2f), %s the POC %.2f' % (ref['val'], ref['vah'], 'above' if last >= ref['poc'] else 'below', ref['poc'])
+    add('Location vs value', v, 1.5, why)
+    if rel:
+        v = {'HIGHER': 1.0, 'OVERLAPPING-HIGHER': 0.5, 'UNCHANGED': 0.0, 'OVERLAPPING-LOWER': -0.5, 'LOWER': -1.0}[rel['migration']]
+        add('Value migration', v, 1.0, 'today\'s value area is %s versus the previous session' % rel['migration'].lower().replace('-', ' '))
+    if use_vol:
+        add('CVD slope (last %d bars)' % k, max(-1.0, min(1.0, cvd_slope * 1.5)), 1.2, 'net delta over the last %d bars is %+.0f%% of the gross flow' % (k, cvd_slope * 100))
+        add('CVD divergence', 1.0 if (div and div['type'] == 'BULLISH') else (-1.0 if (div and div['type'] == 'BEARISH') else 0.0), 1.0, div['text'] if div else 'no price / delta divergence in the last 40 bars')
+        add('Absorption', abs_score, 0.8, ('; '.join('%s %s' % (a['type'].lower(), a['time']) for a in recent_abs[-2:])) if recent_abs else 'no absorption bars in the last 2 hours')
+    if fut and fut.get('windows'):
+        w0 = next((w for w in fut['windows'] if w['label'].startswith('Last')), None) or fut['windows'][0]
+        v = {'long build-up': 1.0, 'short covering': 0.5, 'short build-up': -1.0, 'long unwinding': -0.5, 'no clear build-up': 0.0}[w0['read']]
+        add('Futures OI flow', v, 1.2, '%s: %s (OI %+.2f%%, price %+.2f%%)' % (w0['label'].lower(), w0['read'], w0['oiPct'], w0['pxPct']))
+    if fut and fut.get('basis'):
+        bt_ = fut['basis']['trend']
+        add('Basis trend', 0.4 if bt_ == 'EXPANDING' else (-0.4 if bt_ == 'CONTRACTING' else 0.0), 0.5, 'futures premium is %s (%+.2f pts vs recent average)' % (bt_.lower(), fut['basis']['chg']))
+    wsum = sum(c['w'] for c in comps)
+    score = max(-1.0, min(1.0, sum(c['score'] * c['w'] for c in comps) / wsum)) if wsum else 0.0
+    bias = 'BULLISH' if score >= 0.25 else ('BEARISH' if score <= -0.25 else 'BALANCED')
+    # ---- Entry / SL / TP ----
+    plans = []
+    vah, val, poc = ref['vah'], ref['val'], ref['poc']; vw = max(vah - val, 1.5 * a15)
+    hi12 = max(c['high'] for c in b5[-12:]); lo12 = min(c['low'] for c in b5[-12:])
+    if last > vah + 0.1 * a15:
+        near = last - vah <= 0.6 * a15
+        entry = last if near else vah + 0.1 * a15
+        plans.append(_vf_mkplan(1, 'Acceptance above value - retest of VAH', entry, vah - max(0.6 * a15, 0.25 * vw), vah + 0.5 * vw, vah + 1.0 * vw, bias == 'BULLISH' and near,
+                                'BUY at market while within 0.6 ATR of VAH %.2f' % vah if near else 'BUY LIMIT at %.2f (pullback to VAH)' % entry,
+                                'Valid while price holds above VAH %.2f (stop is back inside value). TP1 / TP2 = half / one value-area width above VAH (measured move).' % vah, a15))
+        plans.append(_vf_mkplan(-1, 'Failed breakout back into value', vah - 0.1 * a15, hi12 + 0.3 * a15, poc, val, False, 'SELL only on a 15m close back below VAH %.2f' % vah,
+                                'Counter-trend: only if the breakout is rejected and delta turns negative; stop above the excursion high; TP1 = POC, TP2 = VAL.', a15))
+    elif last < val - 0.1 * a15:
+        near = val - last <= 0.6 * a15
+        entry = last if near else val - 0.1 * a15
+        plans.append(_vf_mkplan(-1, 'Acceptance below value - retest of VAL', entry, val + max(0.6 * a15, 0.25 * vw), val - 0.5 * vw, val - 1.0 * vw, bias == 'BEARISH' and near,
+                                'SELL at market while within 0.6 ATR of VAL %.2f' % val if near else 'SELL LIMIT at %.2f (pullback to VAL)' % entry,
+                                'Valid while price stays below VAL %.2f (stop is back inside value). TP1 / TP2 = half / one value-area width below VAL (measured move).' % val, a15))
+        plans.append(_vf_mkplan(1, 'Failed breakdown back into value', val + 0.1 * a15, lo12 - 0.3 * a15, poc, vah, False, 'BUY only on a 15m close back above VAL %.2f' % val,
+                                'Counter-trend: only if the breakdown is rejected and delta turns positive; stop below the excursion low; TP1 = POC, TP2 = VAH.', a15))
+    else:
+        if rel and rel['rule80'] and rel['openLoc'] != 'INSIDE':
+            sg = 1 if rel['openLoc'] == 'BELOW' else -1
+            edge_p = prev['val'] if sg > 0 else prev['vah']
+            plans.append(_vf_mkplan(sg, '80% rule: re-entered previous value', last, edge_p - sg * 0.6 * a15, prev['poc'], prev['vah'] if sg > 0 else prev['val'], bias != ('BEARISH' if sg > 0 else 'BULLISH'),
+                                    '%s at market (price re-entered the previous value area)' % ('BUY' if sg > 0 else 'SELL'),
+                                    'Opened %s the previous value area and then closed two 15m bars inside it: price tends to travel to the opposite edge. Stop beyond the re-entry edge.' % rel['openLoc'].lower(), a15))
+        dl = abs(last - val); dh = abs(vah - last)
+        plans.append(_vf_mkplan(1, 'Value-area rotation: buy VAL', val + 0.1 * a15, val - 0.6 * a15, poc, vah, dl <= 0.5 * a15 and bias != 'BEARISH', 'BUY LIMIT at %.2f (value-area low)' % (val + 0.1 * a15),
+                                'Inside value, rotate to the other side: buy where value begins if delta holds. Skip if a 15m candle closes below VAL (that is acceptance below value). TP1 = POC, TP2 = VAH.', a15))
+        plans.append(_vf_mkplan(-1, 'Value-area rotation: sell VAH', vah - 0.1 * a15, vah + 0.6 * a15, poc, val, dh <= 0.5 * a15 and bias != 'BULLISH', 'SELL LIMIT at %.2f (value-area high)' % (vah - 0.1 * a15),
+                                'Inside value, rotate to the other side: sell where value ends if delta fades. Skip if a 15m candle closes above VAH (acceptance above value). TP1 = POC, TP2 = VAL.', a15))
+    # ---- commentary ----
+    def fp(v): return '%.2f' % v
+    C = []
+    dec = '%s volume-flow bias (score %+.2f): ' % (bias, score) + {'BULLISH': 'buyers are in control of the auction.', 'BEARISH': 'sellers are in control of the auction.', 'BALANCED': 'the auction is balanced - rotate inside value rather than chase.'}[bias]
+    C.append({'title': 'Verdict', 'text': dec + ' Volume source: %s.' % vsrc})
+    C.append({'title': 'Value area & POC', 'text': 'Reference value (%s session): POC %s, value area %s-%s (70%% of volume), width %.2f = %.1f ATR(15m). Composite of the last %d sessions (15m bars): POC %s, VAL %s, VAH %s. Price %s is %s. Price tends to gravitate to the POC and to stall at the value-area edges.' % (
+        'today\'s' if ref is today else 'previous', fp(poc), fp(val), fp(vah), vw, vw / a15, len(set(dfn(c['time']) for c in c15)), fp(comp['poc']), fp(comp['val']), fp(comp['vah']), fp(last),
+        'above value' if last > vah else ('below value' if last < val else 'inside value'))})
+    if comp['hvn'] or comp['lvn']:
+        C.append({'title': 'High / low volume nodes', 'text': 'High-volume nodes (acceptance, price lingers - act as magnets and support/resistance): %s. Low-volume nodes (rejection, price moves through quickly): %s. Expect fast travel through an LVN and stalling at an HVN.' % (', '.join(fp(x) for x in comp['hvn']) or 'none besides the POC', ', '.join(fp(x) for x in comp['lvn']) or 'none')})
+    if rel:
+        mt = {'HIGHER': 'value moved completely above yesterday\'s - strong bullish acceptance', 'LOWER': 'value moved completely below yesterday\'s - strong bearish acceptance', 'OVERLAPPING-HIGHER': 'value shifted up but overlaps yesterday\'s - mild bullish', 'OVERLAPPING-LOWER': 'value shifted down but overlaps yesterday\'s - mild bearish', 'UNCHANGED': 'value is unchanged - balance continues'}[rel['migration']]
+        C.append({'title': 'Today vs previous session', 'text': 'Previous value %s-%s (POC %s). Today opened %s it at %s; %s.%s' % (fp(prev['val']), fp(prev['vah']), fp(prev['poc']), rel['openLoc'].lower(), fp(today['open']), mt,
+                  (' The 80% rule is in play: after opening outside value, two 15m closes back inside it make a full rotation to the opposite edge likely.' if rel['rule80'] else ''))})
+    if day_type:
+        C.append({'title': 'Initial balance & day type', 'text': 'Opening range (first hour) %s-%s (%.2f). Day range so far %.2f. Classified as %s. A one-sided extension that holds with rising delta favours continuation; a poke that returns inside the opening range is a failed auction.' % (fp(today['ibLow']), fp(today['ibHigh']), day_type['ibRange'], day_type['dayRange'], day_type['label'])})
+    elif today['bars'] < 12:
+        C.append({'title': 'Initial balance & day type', 'text': 'The opening range is still forming (%d of 12 five-minute bars), so the day type is not classified yet.' % today['bars']})
+    if use_vol:
+        C.append({'title': 'Delta / CVD', 'text': 'Per-bar delta is estimated from where each bar closes inside its range (a close at the high counts as all buying) times its volume - a proxy, not true bid/ask data. Today: %s of volume was buying-side (%s). Cumulative delta over the last %d bars is %s (%+.0f%% of gross flow).%s' % (
+            ('%.0f%%' % today['buyPct']) if today['buyPct'] is not None else 'n/a', 'buyers dominate' if (today['buyPct'] or 50) >= 55 else ('sellers dominate' if (today['buyPct'] or 50) <= 45 else 'balanced'),
+            k, 'rising' if cvd_slope > 0.15 else ('falling' if cvd_slope < -0.15 else 'flat'), cvd_slope * 100, (' ' + div['text']) if div else ' No price / delta divergence in the last 40 bars.')})
+        C.append({'title': 'Absorption & climax', 'text': ('Recent events: ' + '; '.join('%s at %s (%s): %s' % (a['type'].lower(), a['time'], fp(a['price']), a['text']) for a in absb[-4:]) + '. Absorption at a low is a bullish clue only when price then holds above that low; at a high the reverse.') if absb else 'No heavy-volume absorption or climax bars in the last 60 five-minute bars.'})
+        if edge:
+            C.append({'title': 'Does delta work on this symbol?', 'text': 'Over %d samples of the last ~4 sessions, the 6-bar delta imbalance %s the next 6 bars (correlation %+.2f, %s). %s' % (
+                edge['n'], edge['sign'], edge['corr'], 'statistically meaningful' if edge['significant'] else 'not statistically meaningful - treat as noise',
+                ('Strong one-sided readings (|imbalance| >= 25%%) pointed the right way %d%% of %d times.' % (edge['hit'], edge['signals'])) if edge['hit'] is not None else 'Too few strong readings to score a hit rate.')})
+    if fut and fut.get('basis'):
+        b = fut['basis']
+        C.append({'title': 'Futures basis', 'text': 'Futures trade %+.2f pts (%+.1f bps) over spot versus a cost-of-carry fair premium of ~%.2f pts with %.1f days to expiry (deviation %+.2f pts / %+.1f bps). Basis is %s (%+.2f vs its recent average) and sits at percentile %d of the sample (%.2f to %.2f). An expanding premium means leveraged longs are paying up; a collapsing one means longs are being cut or shorts are pressing.' % (
+            b['pts'], b['bps'], b['fair'], b['daysToExp'], b['dev'], b['devBps'], b['trend'].lower(), b['chg'], b['pct'], b['min'], b['max'])})
+    if fut and fut.get('oi'):
+        wtxt = '; '.join('%s: %s (OI %+d = %+.2f%%, price %+.2f%%)' % (w['label'].lower(), w['read'], w['oiChg'], w['oiPct'], w['pxPct']) for w in fut.get('windows', [])) or 'history is still being collected - the sampler stores a reading about every 5 minutes while this symbol is open, so check back shortly for the build-up read'
+        C.append({'title': 'Futures OI flow', 'text': 'Futures open interest %s units%s, turnover (volume/OI) %s%%. %s. Reading guide: OI up with price up = long build-up (bullish); OI up with price down = short build-up (bearish); OI down with price up = short covering (weak rally); OI down with price down = long unwinding (weak decline).%s' % (
+            format(fut['oi'], ','), (', next-month OI %s (%.0f%% rolled)' % (format(fut['nextOI'], ','), fut['rollPct'])) if fut.get('nextOI') else '', fut.get('turnover') if fut.get('turnover') is not None else 'n/a', wtxt[:1].upper() + wtxt[1:],
+            (' Roll-over is heavy, so OI changes near expiry mostly reflect rolling, not fresh direction.' if (fut.get('rollPct') or 0) > 60 else ''))})
+    elif fs:
+        C.append({'title': 'Futures OI flow', 'text': 'Futures open interest was not available from the data feed right now, so the build-up read is skipped.'})
+    else:
+        C.append({'title': 'Futures basis & OI', 'text': 'Basis and OI flow apply to NSE symbols with a futures contract; this symbol has none in the feed, so only the volume-profile and delta reads are shown.'})
+    C.append({'title': 'Entry / SL / TP', 'text': '; '.join('%s %s - entry %s, SL %s, TP1 %s (%.1fR), TP2 %s (%.1fR)%s' % (p['side'], p['label'], fp(p['entry']), fp(p['sl']), fp(p['tp1']), p['rr1'], fp(p['tp2']), p['rr2'], ' [ACTIVE]' if p['active'] else ' [conditional]') for p in plans) + '. Stops sit just inside / beyond the value-area edge, so a close through the edge means the idea is wrong.'})
+    C.append({'title': 'Risks & limits', 'text': 'The profile uses the last few sessions only (the feed gives ~300 bars per timeframe), so value areas are indicative. Index volume comes from the futures contract. Delta is estimated from candle shape, not from the order book. Treat the output as context for timing and levels, not as a signal on its own. Educational model, not financial advice.'})
+    C.append({'title': 'Method', 'text': 'Volume is spread across each bar\'s price range to build the profile; the value area expands from the POC until it holds 70% of volume; nodes are local maxima / minima of the smoothed profile. Bias is a weighted vote of location vs value, value migration, CVD slope, divergence, absorption, futures OI flow and basis trend.'})
+    return {'bias': bias, 'score': round(score, 2), 'decision': dec, 'last': r2(last), 'atr15': r2(a15), 'volumeSource': vsrc, 'composite': comp, 'profile': rows, 'ref': {'poc': poc, 'val': val, 'vah': vah, 'which': 'today' if ref is today else 'previous'},
+            'sessions': srows, 'rel': rel, 'dayType': day_type, 'delta': {'buyPct': today['buyPct'], 'slope': round(cvd_slope, 2), 'k': k, 'divergence': div, 'cvdLast': round(sess_cvd[-1]) if sess_cvd else None}, 'absorption': absb[-6:], 'edge': edge,
+            'futures': fut, 'components': comps, 'plans': plans, 'comments': C}
+
+@app.route('/api/dashboard/mprofile', methods=['GET'])
+@login_required
+def dashboard_mprofile():
+    import re as _re
+    tv = (request.args.get('tv') or '').strip().upper()
+    if not _re.fullmatch(_DASH_TV_SYM_RE, tv):
+        return jsonify({'success': False, 'error': 'Run Analyse first'}), 400
+    try:
+        r = _dash_mprofile(tv)
+    except Exception as e:
+        return jsonify({'success': False, 'error': 'Market profile analysis failed: ' + str(e)[:200]}), 500
+    if not r:
+        return jsonify({'success': False, 'error': 'Not enough 5m / 15m candles for ' + tv + ' to build a volume profile.'}), 502
+    r.update({'success': True, 'tvSymbol': tv})
+    return jsonify(r)
+
+# --- Symbol tab: GEX (dealer gamma exposure) from the option chain. ---
+_GX_LOTS = {'NIFTY': 75, 'BANKNIFTY': 30, 'FINNIFTY': 65, 'MIDCPNIFTY': 120, 'SENSEX': 20}
+
+def _gx_gamma(spot, strike, iv_pct, dte_days, r=0.07):
+    """Black-Scholes gamma (per 1 unit of spot). 0.0 on degenerate input."""
+    try:
+        sg = float(iv_pct or 0) / 100.0; t = max(float(dte_days or 0), 0.0) / 365.0
+        if spot <= 0 or strike <= 0 or sg <= 0 or t <= 0:
+            return 0.0
+        d1 = (math.log(spot / strike) + (r + 0.5 * sg * sg) * t) / (sg * math.sqrt(t))
+        return math.exp(-0.5 * d1 * d1) / math.sqrt(2 * math.pi) / (spot * sg * math.sqrt(t))
+    except Exception:
+        return 0.0
+
+def _gx_book(rows, atm_iv, dte, lot):
+    """Per strike: (strike, call OI units, call IV, put OI units, put IV). Missing leg IV falls back to the ATM IV."""
+    out = []
+    for r in rows:
+        civ = r['ceIV'] if r.get('ceIV') else atm_iv
+        piv = r['peIV'] if r.get('peIV') else atm_iv
+        out.append((r['strike'], r['ceOI'] * lot, civ, r['peOI'] * lot, piv))
+    return out
+
+def _gx_net(book, S, dte):
+    """Dealer net gamma exposure in rupees per +1%% move, assuming dealers are long calls / short puts. Returns (net, call, put)."""
+    cg = sum(_gx_gamma(S, k, civ, dte) * coi for k, coi, civ, poi, piv in book) * S * S * 0.01
+    pg = sum(_gx_gamma(S, k, piv, dte) * poi for k, coi, civ, poi, piv in book) * S * S * 0.01
+    return cg - pg, cg, pg
+
+def _gx_dealer_delta(book, S, dte):
+    """Dealer option delta in underlying units (long calls, short puts)."""
+    d = 0.0
+    for k, coi, civ, poi, piv in book:
+        if coi: d += coi * _bs_delta(S, k, civ, dte, 'CE')
+        if poi: d -= poi * _bs_delta(S, k, piv, dte, 'PE')
+    return d
+
+def _dash_gex(tv, which=0):
+    base, _x = _oc_underlying(tv)
+    if not base:
+        return {'error': 'GEX needs an NSE/BSE F&O symbol (index or F&O stock).'}
+    ch = _oc_load(tv, which)
+    if ch.get('error'):
+        return ch
+    d1 = _dash_candles(tv, '1d'); h1 = _dash_candles(tv, '1h')
+    spot, expiry = ch['spot'], ch['expiry']
+    rows_all = sorted(ch['rows'], key=lambda r: r['strike'])
+    if len(rows_all) < 7 or spot <= 0:
+        return {'error': 'The option chain has too few strikes to compute gamma exposure.'}
+    ai = min(range(len(rows_all)), key=lambda j: abs(rows_all[j]['strike'] - spot))
+    rows = rows_all[max(0, ai - _OC_WINDOW):ai + _OC_WINDOW + 1]
+    step = min(rows[j + 1]['strike'] - rows[j]['strike'] for j in range(len(rows) - 1))
+    dte = _oc_dte(expiry)
+    near = [r for r in rows if abs(r['strike'] - spot) <= 1.5 * step]
+    ivs = [x for r in near for x in (r['ceIV'], r['peIV']) if x and x > 0]
+    if not ivs:
+        return {'error': 'No implied-volatility data in the chain (market closed or illiquid).'}
+    atm_iv = sum(ivs) / len(ivs)
+    lot = ch.get('lot'); lot_src = 'exchange contract size'
+    if not lot:
+        lot = _GX_LOTS.get(base, 1); lot_src = 'assumed %d (contract size not available)' % lot if base in _GX_LOTS else 'per share (no lot size available)'
+    mult = lot if ch.get('hasChg') else 1      # NSE reports OI in lots; Zerodha quotes are already in units
+    book = _gx_book(rows, atm_iv, dte, mult)
+    r2 = lambda v: round(v, 2)
+    CR = 1e7
+    net, cg, pg = _gx_net(book, spot, dte)
+    gross = cg + pg
+    # ---- per-strike table ----
+    srows = []
+    for k, coi, civ, poi, piv in book:
+        c = _gx_gamma(spot, k, civ, dte) * coi * spot * spot * 0.01; p = _gx_gamma(spot, k, piv, dte) * poi * spot * spot * 0.01
+        srows.append({'strike': k, 'call': round(c / CR, 2), 'put': round(-p / CR, 2), 'net': round((c - p) / CR, 2), 'gross': round((c + p) / CR, 2), 'atm': abs(k - spot) <= step / 2 + 1e-9})
+    # ---- gamma flip: where net exposure changes sign as spot moves (strike IVs held fixed) ----
+    grid = [spot * (0.94 + 0.12 * i / 120.0) for i in range(121)]
+    nets = [_gx_net(book, S, dte)[0] for S in grid]
+    flips = [(grid[i] + (grid[i + 1] - grid[i]) * (abs(nets[i]) / (abs(nets[i]) + abs(nets[i + 1])) if (abs(nets[i]) + abs(nets[i + 1])) else 0.5)) for i in range(len(grid) - 1) if nets[i] * nets[i + 1] < 0]
+    flip = min(flips, key=lambda x: abs(x - spot)) if flips else None
+    # ---- levels ----
+    above = [s for s in srows if s['strike'] >= spot and s['call'] > 0]; below = [s for s in srows if s['strike'] <= spot and s['put'] < 0]
+    call_wall = max(above, key=lambda s: s['call']) if above else None
+    put_wall = min(below, key=lambda s: s['put']) if below else None
+    magnet = max([s for s in srows if abs(s['strike'] - spot) <= 6 * step] or srows, key=lambda s: s['gross'])
+    regime = 'LONG GAMMA' if net > 0 else 'SHORT GAMMA'
+    near_flip = flip is not None and abs(flip - spot) / spot <= 0.003
+    # ---- dealer hedge ladder: exact change in dealer delta between spot and the shocked spot ----
+    D0 = _gx_dealer_delta(book, spot, dte)
+    ladder = []
+    for m in (-2.0, -1.0, -0.5, 0.5, 1.0, 2.0):
+        S2 = spot * (1 + m / 100.0)
+        fl = -(_gx_dealer_delta(book, S2, dte) - D0) * S2     # + = dealers must BUY the underlying
+        ladder.append({'move': m, 'spot': r2(S2), 'flowCr': round(fl / CR, 1), 'action': 'BUY' if fl > 0 else 'SELL', 'net': round(_gx_net(book, S2, dte)[0] / CR, 2)})
+    # ---- decision & plans ----
+    atr_h = (_bt_atr_series(h1)[-1] if (h1 and len(h1) > 20) else 0.0) or spot * 0.003
+    t_trend = _sc_trend(h1) if h1 else 0
+    sigma_move = spot * atm_iv / 100 * (max(dte, 0.02) / 365.0) ** 0.5
+    plans = []
+    if regime == 'LONG GAMMA':
+        res_lv = call_wall['strike'] if call_wall else spot + 1.0 * sigma_move
+        sup_lv = put_wall['strike'] if put_wall else spot - 1.0 * sigma_move
+        mg = magnet['strike']
+        near_res = res_lv - spot <= max(0.6 * atr_h, 0.5 * step); near_sup = spot - sup_lv <= max(0.6 * atr_h, 0.5 * step)
+        pad = max(0.5 * step, 0.6 * atr_h)
+        plans.append(_vf_mkplan(-1, 'Long-gamma fade at call wall %.0f' % res_lv, res_lv - 0.1 * pad, res_lv + pad, mg if mg < res_lv else spot, sup_lv, near_res,
+                                'SELL at market (price is at the call-gamma wall)' if near_res else 'SELL LIMIT at %.2f (call-gamma wall)' % (res_lv - 0.1 * pad),
+                                'Dealers are long gamma, so they sell rallies and buy dips: moves tend to fade toward the magnet %.0f. Stop beyond the wall - a close through it means the gamma cap has failed.' % mg, atr_h))
+        plans.append(_vf_mkplan(1, 'Long-gamma bounce at put wall %.0f' % sup_lv, sup_lv + 0.1 * pad, sup_lv - pad, mg if mg > sup_lv else spot, res_lv, near_sup,
+                                'BUY at market (price is at the put-gamma wall)' if near_sup else 'BUY LIMIT at %.2f (put-gamma wall)' % (sup_lv + 0.1 * pad),
+                                'Dealer buying into dips supports the put wall %.0f. Stop below the wall; a close under it means the cushion is gone.' % sup_lv, atr_h))
+        ob = 'RANGE-BOUND'
+    else:
+        f_lv = flip if flip else spot
+        sgn = t_trend or ((-1 if spot < f_lv else 1) if flip else -1)
+        pad = max(0.6 * atr_h, 0.4 * step)
+        trig = (spot - f_lv) * sgn >= 0 or abs(spot - f_lv) <= 0.6 * atr_h
+        entry = spot if trig else f_lv
+        sl = f_lv - sgn * pad
+        if (entry - sl) * sgn > 2.0 * atr_h:
+            sl = entry - sgn * 2.0 * atr_h
+        wall = put_wall['strike'] if (sgn < 0 and put_wall) else (call_wall['strike'] if (sgn > 0 and call_wall) else None)
+        dist0 = max((entry - sl) * sgn, 0.5 * atr_h)
+        tp1 = entry + sgn * 1.5 * dist0
+        tp2 = wall if (wall is not None and (wall - tp1) * sgn > 0.5 * dist0) else entry + sgn * 3.0 * dist0
+        plans.append(_vf_mkplan(sgn, 'Short-gamma momentum %s' % ('breakdown' if sgn < 0 else 'breakout'), entry, sl, tp1, tp2, trig,
+                                ('%s at market (negative gamma: dealer hedging accelerates the move)' % ('SELL' if sgn < 0 else 'BUY')) if trig else ('%s STOP at %.2f (only on a move through the flip)' % ('SELL' if sgn < 0 else 'BUY', f_lv)),
+                                'Dealers are short gamma: they sell into falls and buy into rises, which amplifies moves. Stop sits back across the flip level %.0f; a reclaim of it means the acceleration thesis is off. TP1 = 1.5R, TP2 = %s.' % (f_lv, 'the put-gamma wall' if (sgn < 0 and wall is not None) else ('the call-gamma wall' if (sgn > 0 and wall is not None) else '3R')), atr_h))
+        plans.append(_vf_mkplan(-sgn, 'Mean-reversion if the flip is reclaimed', f_lv - sgn * 0.1 * pad, f_lv + sgn * pad, magnet['strike'], spot - sgn * sigma_move * 0.5, False,
+                                '%s only after a 15m close back %s the flip %.0f' % ('BUY' if sgn < 0 else 'SELL', 'above' if sgn < 0 else 'below', f_lv),
+                                'Counter-trend: if price recovers the gamma flip, dealers turn long gamma again and moves start to fade toward the magnet %.0f.' % magnet['strike'], atr_h))
+        ob = 'BEARISH' if sgn < 0 else 'BULLISH'
+    oc = _oc_analyse(tv, ch, d1, h1, force_bias=ob)
+    opt_trade = oc.get('optionTrade') if not oc.get('error') else None
+    structs = oc.get('structures') if not oc.get('error') else []
+    # ---- commentary ----
+    fp = lambda v: '%.2f' % v
+    crs = lambda v: ('{:+,.0f}'.format(v) if abs(v) >= 100 else '%+.1f' % v)
+    unit = 'Rs crore per 1% move'
+    if regime == 'LONG GAMMA':
+        dec = 'LONG GAMMA (net %s cr per 1%%): dealers lean against moves - expect mean reversion and pinning%s.' % (crs(net / CR), (' toward %.0f' % magnet['strike']))
+    else:
+        dec = 'SHORT GAMMA (net %s cr per 1%%): dealer hedging amplifies moves - expect trending, faster, wider swings.' % crs(net / CR)
+    if near_flip:
+        dec += ' Spot is within 0.3%% of the gamma flip (%.0f): the regime can switch quickly, so expect whipsaws.' % flip
+    C = [{'title': 'Verdict', 'text': dec}]
+    C.append({'title': 'What GEX means', 'text': 'Option dealers hedge their books with the underlying. When they are net LONG gamma they must sell as price rises and buy as it falls, which stabilises price. When they are net SHORT gamma they must buy as price rises and sell as it falls, which accelerates moves. GEX estimates the rupee value of that hedging per 1% move: positive = stabilising, negative = destabilising.'})
+    C.append({'title': 'Gamma flip', 'text': ('Gamma flip (zero-gamma) level is %.2f, %.2f%% %s spot %.2f: above it dealers are long gamma (calm, mean-reverting), below it short gamma (fast, trending). Distance to flip is %.1f x the expiry 1-sigma move.' % (flip, abs(flip - spot) / spot * 100, 'below' if flip < spot else 'above', spot, abs(flip - spot) / sigma_move if sigma_move else 0)) if flip else 'Net gamma does not change sign within +/-6%% of spot, so the %s regime is stable for realistic moves.' % regime.lower()})
+    C.append({'title': 'Gamma walls & magnet', 'text': 'Call-gamma wall %s (%s cr) acts as a cap; put-gamma wall %s (%s cr) acts as a floor; the largest gross gamma is at %.0f (%.1f cr) - the strike price tends to be pulled toward into expiry (pinning).%s' % (
+        ('%.0f' % call_wall['strike']) if call_wall else 'none above spot', ('%.1f' % call_wall['call']) if call_wall else '-', ('%.0f' % put_wall['strike']) if put_wall else 'none below spot', ('%.1f' % abs(put_wall['put'])) if put_wall else '-', magnet['strike'], magnet['gross'],
+        (' With %.1f days to expiry gamma is concentrated near the money, so pinning and sharp dealer-driven swings both intensify.' % dte) if dte < 2 else '')})
+    C.append({'title': 'Dealer hedge flow', 'text': 'If spot moves: ' + '; '.join('%+.1f%% to %.0f -> dealers %s ~%s cr' % (l['move'], l['spot'], l['action'], '{:,.0f}'.format(abs(l['flowCr']))) for l in ladder) + '. In long gamma the actions oppose the move (stabilising); in short gamma they follow it (amplifying).'})
+    C.append({'title': 'Trade approach', 'text': ('Long-gamma regime: favour range tactics - fade the walls toward the magnet, sell premium (iron condor between the walls) and avoid chasing breakouts. Exit if price closes through a wall or the flip.' if regime == 'LONG GAMMA' else
+                                                 'Short-gamma regime: respect momentum - trade breakouts/breakdowns through the flip, keep size small because ranges are wide, prefer owning options (long straddle / directional long options) over selling premium.')})
+    if opt_trade or structs:
+        C.extend([c for c in oc['comments'] if c['title'].startswith(('Underlying trade', 'Option buying', 'Bull put', 'Bear call', 'Iron condor'))])
+    C.append({'title': 'Assumptions & limits', 'text': 'GEX assumes dealers are long the calls and short the puts held by customers - the standard convention, but not observable. In Indian index options this can be wrong (retail often buys short-dated options and dealers/prop desks are on both sides), so treat the sign and the flip level as a hypothesis and confirm with price action. Only the %s expiry is included; contracts of %d units per lot (%s); OI is %s%s. Gamma uses each strike\'s own implied volatility held fixed. Educational model, not financial advice.' % (
+        expiry, lot, lot_src, 'as of the previous close (NSE feed)' if ch.get('hasChg') else 'live from Zerodha quotes', ' and converted from lots to units' if ch.get('hasChg') else '')})
+    C.append({'title': 'Method', 'text': 'Black-Scholes gamma per strike x open interest x lot x spot^2 x 1%; calls count positive, puts negative; the flip is found by repricing gamma over spot +/-6%; the hedge ladder is the exact change in dealer delta between spot and each shocked level. Entry / SL / TP anchor on the flip, the gamma walls and the magnet.'})
+    return {'regime': regime, 'decision': dec, 'spot': r2(spot), 'expiry': expiry, 'dte': round(dte, 2), 'atmIV': round(atm_iv, 2), 'lot': lot, 'lotSource': lot_src, 'netGex': round(net / CR, 2), 'callGex': round(cg / CR, 2), 'putGex': round(-pg / CR, 2), 'grossGex': round(gross / CR, 2),
+            'flip': r2(flip) if flip else None, 'nearFlip': near_flip, 'callWall': call_wall['strike'] if call_wall else None, 'putWall': put_wall['strike'] if put_wall else None, 'magnet': magnet['strike'], 'sigmaMove': r2(sigma_move),
+            'strikes': srows, 'ladder': ladder, 'curve': [[r2(grid[i]), round(nets[i] / CR, 2)] for i in range(0, 121, 6)], 'plans': plans, 'optionTrade': opt_trade, 'structures': structs, 'source': ch['source'], 'unit': unit, 'comments': C}
+
+@app.route('/api/dashboard/gex', methods=['GET'])
+@login_required
+def dashboard_gex():
+    import re as _re
+    tv = (request.args.get('tv') or '').strip().upper()
+    if not _re.fullmatch(_DASH_TV_SYM_RE, tv):
+        return jsonify({'success': False, 'error': 'Run Analyse first'}), 400
+    try:
+        which = 1 if (request.args.get('exp') or '0') == '1' else 0
+        r = _dash_gex(tv, which)
+    except Exception as e:
+        return jsonify({'success': False, 'error': 'GEX analysis failed: ' + str(e)[:200]}), 500
     if r.get('error'):
         return jsonify({'success': False, 'error': r['error']}), 502
     r.update({'success': True, 'tvSymbol': tv})
@@ -28238,6 +28898,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <button class="mv-analyse-btn" id="mvEvBtn" type="button">Event calendar</button>
             <button class="mv-analyse-btn" id="mvIvBtn" type="button">IV surface &amp; event vol</button>
             <button class="mv-analyse-btn" id="mvOfBtn" type="button">OI build-up flow</button>
+            <button class="mv-analyse-btn" id="mvMfBtn" type="button">Market profile &amp; volume flow</button>
+            <span style="display:inline-flex;gap:4px;align-items:center"><button class="mv-analyse-btn" id="mvGxBtn" type="button">GEX (gamma exposure)</button></span>
             <button class="mv-analyse-btn" id="mvScBtn" type="button">Scalping</button>
             <button class="mv-analyse-btn" id="mvHfBtn" type="button">High frequency analysis</button>
             <span style="display:inline-flex;gap:4px;align-items:center;flex-wrap:wrap"><button class="mv-analyse-btn" id="mvPsBtn" type="button">Position size</button>
@@ -28270,6 +28932,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <div id="mvEvOut" style="margin-top:12px"></div>
           <div id="mvIvOut" style="margin-top:12px"></div>
           <div id="mvOfOut" style="margin-top:12px"></div>
+          <div id="mvMfOut" style="margin-top:12px"></div>
+          <div id="mvGxOut" style="margin-top:12px"></div>
           <div id="mvScOut" style="margin-top:12px"></div>
           <div id="mvHfOut" style="margin-top:12px"></div>
           <div id="mvPsOut" style="margin-top:12px"></div>
@@ -28517,7 +29181,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       body.innerHTML = '<div class="mv-unavail">Analysing…</div>';
       if (free) {
         curTv = null; curPlan = null;
-        ['mvSymbolActions', 'mvQuantOut', 'mvPredOut', 'mvOverallOut', 'mvAlgoOut', 'mvSentOut', 'mvFlowOut', 'mvPlanOut', 'mvBtOut', 'mvSrOut', 'mvRsOut', 'mvMcOut', 'mvVfOut', 'mvSeOut', 'mvPaOut', 'mvGpOut', 'mvGsOut', 'mvOcOut', 'mvEvOut', 'mvIvOut', 'mvOfOut', 'mvMpOut', 'mvArOut', 'mvScOut', 'mvHfOut', 'mvPsOut', 'mvPdfMsg'].forEach(function(id) { var e = document.getElementById(id); if (e) { e.style.display = id === 'mvSymbolActions' ? 'none' : ''; if (id !== 'mvSymbolActions') e.innerHTML = ''; } });
+        ['mvSymbolActions', 'mvQuantOut', 'mvPredOut', 'mvOverallOut', 'mvAlgoOut', 'mvSentOut', 'mvFlowOut', 'mvPlanOut', 'mvBtOut', 'mvSrOut', 'mvRsOut', 'mvMcOut', 'mvVfOut', 'mvSeOut', 'mvPaOut', 'mvGpOut', 'mvGsOut', 'mvOcOut', 'mvEvOut', 'mvIvOut', 'mvOfOut', 'mvMfOut', 'mvGxOut', 'mvMpOut', 'mvArOut', 'mvScOut', 'mvHfOut', 'mvPsOut', 'mvPdfMsg'].forEach(function(id) { var e = document.getElementById(id); if (e) { e.style.display = id === 'mvSymbolActions' ? 'none' : ''; if (id !== 'mvSymbolActions') e.innerHTML = ''; } });
       }
       resultCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       if (btn) btn.disabled = true;
@@ -29187,20 +29851,83 @@ HTML_PAGE = r"""<!DOCTYPE html>
       h += '<div class="mv-lbl" style="margin:12px 0 2px">ENTRY / SL / TP FROM THE FLOW BIAS</div>' + planCards(d.plans) + optCards(d);
       return h + '<div style="margin-top:10px">' + commentsHtml(d.comments) + '</div>';
     }
+    function fmtCr(v) { return (v >= 0 ? '+' : '−') + Math.abs(v).toLocaleString(undefined, { maximumFractionDigits: Math.abs(v) >= 100 ? 0 : 1 }); }
+    function renderMf(d) {
+      var col = d.bias === 'BULLISH' ? '#1a7f4b' : (d.bias === 'BEARISH' ? '#c0392b' : '#8a8474');
+      var c = d.composite, rf = d.ref, dl = d.delta, bw = c.bw;
+      var h = '<div class="mv-lbl" style="margin-bottom:6px">MARKET PROFILE &amp; VOLUME FLOW — ' + esc(d.tvSymbol) + ' <span style="color:#8a8474;font-weight:400">(' + esc(d.volumeSource) + ')</span></div>' +
+        '<div style="font-size:21px;font-weight:700;color:' + col + '">' + esc(d.bias) + ' <span style="font-size:12px;font-weight:400;color:#5b5648">· score ' + (d.score >= 0 ? '+' : '') + n2(d.score, 2) + ' · reference = ' + esc(rf.which) + ' session value</span></div>' +
+        '<div style="font-size:13px;margin:4px 0 8px">' + esc(d.decision) + '</div>' +
+        '<div class="mv-sum-row" style="margin:8px 0;grid-template-columns:repeat(auto-fit,minmax(100px,1fr))">' + sbox('LAST', n2(d.last)) + sbox('POC', n2(rf.poc)) + sbox('VALUE HIGH', n2(rf.vah), 'short') + sbox('VALUE LOW', n2(rf.val), 'buy') +
+        sbox('ATR (15m)', n2(d.atr15)) + sbox('BUYING SHARE', dl.buyPct != null ? dl.buyPct + '%' : '—', dl.buyPct >= 55 ? 'buy' : (dl.buyPct <= 45 ? 'short' : '')) + sbox('CVD SLOPE', (dl.slope >= 0 ? '+' : '') + Math.round(dl.slope * 100) + '%', dl.slope > 0.15 ? 'buy' : (dl.slope < -0.15 ? 'short' : '')) + '</div>';
+      h += '<div class="mv-lbl" style="margin:10px 0 3px">VOLUME PROFILE — recent sessions (blue = 70% value area, orange = POC)</div><div style="font-family:ui-monospace,Consolas,monospace;font-size:11px;line-height:1.4">' +
+        d.profile.slice().reverse().map(function(r) {
+          var isPoc = Math.abs(r[0] - c.poc) < bw / 2 + 1e-9, isLast = d.last >= r[0] - bw / 2 && d.last < r[0] + bw / 2;
+          return '<div style="display:flex;align-items:center;gap:6px"><span style="width:68px;text-align:right;color:' + (isLast ? '#1d1b16' : '#8a8474') + ';font-weight:' + (isLast || isPoc ? 700 : 400) + '">' + n2(r[0]) + '</span>' +
+            '<span style="display:inline-block;height:9px;width:' + Math.max(0.5, r[1] * 62).toFixed(1) + '%;background:' + (isPoc ? '#b8651b' : (r[2] ? '#5b8def' : '#c9c4b6')) + '"></span>' +
+            (isLast ? '<span style="color:#1d1b16;font-weight:700">◄ last ' + n2(d.last) + '</span>' : '') + (isPoc ? '<span style="color:#b8651b">POC</span>' : '') + '</div>';
+        }).join('') + '</div>';
+      h += '<div class="mv-lbl" style="margin:10px 0 3px">SESSION PROFILES</div><div class="mv-tf-table-wrap"><table class="mv-tf-table"><thead><tr><th>Date</th><th>Open</th><th>High</th><th>Low</th><th>Close</th><th>POC</th><th>Value low</th><th>Value high</th><th>Opening range</th><th>Buying %</th></tr></thead><tbody>' +
+        d.sessions.map(function(s) { return '<tr><td>' + esc(s.date) + (s.complete ? '' : ' *') + '</td><td>' + n2(s.open) + '</td><td>' + n2(s.high) + '</td><td>' + n2(s.low) + '</td><td>' + n2(s.close) + '</td><td><b>' + n2(s.poc) + '</b></td><td>' + n2(s.val) + '</td><td>' + n2(s.vah) + '</td><td>' + n2(s.ibLow) + '–' + n2(s.ibHigh) + '</td><td class="' + (s.buyPct >= 55 ? 'mv-bias-bull' : (s.buyPct <= 45 ? 'mv-bias-bear' : '')) + '">' + (s.buyPct != null ? s.buyPct : '—') + '</td></tr>'; }).join('') + '</tbody></table></div>' +
+        '<div style="font-size:11px;color:#8a8474;margin-top:2px">* partial session. ' + (d.dayType ? 'Day type: ' + esc(d.dayType.label) + '. ' : '') + (d.rel ? 'Value ' + esc(d.rel.migration.toLowerCase()) + ' vs previous day; opened ' + esc(d.rel.openLoc.toLowerCase()) + ' previous value' + (d.rel.rule80 ? ' · 80% rule in play' : '') + '.' : '') + '</div>';
+      h += '<div class="mv-lbl" style="margin:10px 0 3px">WHAT IS DRIVING THE BIAS</div><div class="mv-tf-table-wrap"><table class="mv-tf-table"><thead><tr><th>Factor</th><th>Score</th><th>Weight</th><th>Reading</th></tr></thead><tbody>' +
+        d.components.map(function(x) { return '<tr><td style="text-align:left">' + esc(x.name) + '</td><td class="' + (x.score > 0.15 ? 'mv-bias-bull' : (x.score < -0.15 ? 'mv-bias-bear' : '')) + '"><b>' + (x.score >= 0 ? '+' : '') + x.score + '</b></td><td>' + x.w + '</td><td style="text-align:left;font-size:11px">' + esc(x.why) + '</td></tr>'; }).join('') + '</tbody></table></div>';
+      if (d.absorption && d.absorption.length) h += '<div class="mv-lbl" style="margin:10px 0 3px">ABSORPTION &amp; CLIMAX EVENTS (5m)</div><div class="mv-tf-table-wrap"><table class="mv-tf-table"><thead><tr><th>Time</th><th>Type</th><th>Price</th><th>Rel. volume</th><th>Read</th></tr></thead><tbody>' +
+        d.absorption.map(function(a) { return '<tr><td>' + esc(a.time) + '</td><td class="' + (a.type === 'BULLISH' ? 'mv-bias-bull' : (a.type === 'BEARISH' ? 'mv-bias-bear' : '')) + '"><b>' + esc(a.type) + '</b></td><td>' + n2(a.price) + '</td><td>' + a.rv + '×</td><td style="text-align:left;font-size:11px">' + esc(a.text) + '</td></tr>'; }).join('') + '</tbody></table></div>';
+      var f = d.futures;
+      if (f) {
+        h += '<div class="mv-lbl" style="margin:10px 0 3px">FUTURES — ' + esc(f.symbol) + '</div>';
+        if (f.basis) h += '<div class="mv-sum-row" style="margin:4px 0;grid-template-columns:repeat(auto-fit,minmax(105px,1fr))">' + sbox('BASIS (pts)', (f.basis.pts >= 0 ? '+' : '') + n2(f.basis.pts) + ' <span style="font-size:10px;color:#8a8474">' + f.basis.bps + ' bps</span>') + sbox('FAIR CARRY', n2(f.basis.fair)) + sbox('vs FAIR', (f.basis.dev >= 0 ? '+' : '') + n2(f.basis.dev)) + sbox('TREND', esc(f.basis.trend), f.basis.trend === 'EXPANDING' ? 'buy' : (f.basis.trend === 'CONTRACTING' ? 'short' : '')) + sbox('PERCENTILE', f.basis.pct) + '</div>';
+        if (f.oi) h += '<div class="mv-sum-row" style="margin:4px 0;grid-template-columns:repeat(auto-fit,minmax(105px,1fr))">' + sbox('OPEN INTEREST', f.oi.toLocaleString()) + sbox('VOLUME / OI', f.turnover != null ? f.turnover + '%' : '—') + (f.rollPct != null ? sbox('ROLLED TO NEXT', f.rollPct + '%') : '') + sbox('OI SNAPSHOTS', f.snapshots || 0) + '</div>';
+        if (f.windows && f.windows.length) h += '<div class="mv-tf-table-wrap"><table class="mv-tf-table"><thead><tr><th>Window</th><th>OI change</th><th>Price</th><th>Read</th></tr></thead><tbody>' +
+          f.windows.map(function(w) { return '<tr><td style="text-align:left">' + esc(w.label) + ' <span style="color:#8a8474">(' + w.minutes + ' min)</span></td><td>' + (w.oiChg >= 0 ? '+' : '') + w.oiChg.toLocaleString() + ' (' + (w.oiPct >= 0 ? '+' : '') + w.oiPct + '%)</td><td>' + (w.pxPct >= 0 ? '+' : '') + w.pxPct + '%</td><td class="' + (w.dir > 0 ? 'mv-bias-bull' : (w.dir < 0 ? 'mv-bias-bear' : '')) + '"><b>' + esc(w.read) + '</b></td></tr>'; }).join('') + '</tbody></table></div>';
+        else if (f.oi) h += '<div style="font-size:12px;color:#8a8474">Collecting OI history — a reading is stored about every 5 minutes while this symbol is open; click again later for the build-up read.</div>';
+      }
+      h += '<div class="mv-lbl" style="margin:12px 0 2px">ENTRY / SL / TP FROM THE VALUE AREA</div>' + planCards(d.plans);
+      return h + '<div style="margin-top:10px">' + commentsHtml(d.comments) + '</div>';
+    }
+    function renderGx(d) {
+      var long_ = d.regime === 'LONG GAMMA', col = long_ ? '#1a7f4b' : '#c0392b';
+      var h = '<div class="mv-lbl" style="margin-bottom:6px">GEX — DEALER GAMMA EXPOSURE — ' + esc(d.tvSymbol) + ' <span style="color:#8a8474;font-weight:400">(' + esc(d.source) + ' · expiry ' + esc(d.expiry) + ' · ' + d.dte + ' d)</span></div>' +
+        '<div style="font-size:21px;font-weight:700;color:' + col + '">' + esc(d.regime) + ' <span style="font-size:12px;font-weight:400;color:#5b5648">· net ' + fmtCr(d.netGex) + ' cr per 1% move</span></div>' +
+        '<div style="font-size:13px;margin:4px 0 8px">' + esc(d.decision) + '</div>' +
+        '<div class="mv-sum-row" style="margin:8px 0;grid-template-columns:repeat(auto-fit,minmax(105px,1fr))">' + sbox('SPOT', n2(d.spot)) + sbox('GAMMA FLIP', d.flip != null ? n2(d.flip) : 'none ±6%') + sbox('CALL WALL', d.callWall != null ? n2(d.callWall, 0) : '—', 'short') + sbox('PUT WALL', d.putWall != null ? n2(d.putWall, 0) : '—', 'buy') +
+        sbox('MAGNET', n2(d.magnet, 0)) + sbox('CALL GEX', fmtCr(d.callGex) + ' cr') + sbox('PUT GEX', fmtCr(d.putGex) + ' cr') + sbox('GROSS GEX', Math.round(d.grossGex).toLocaleString() + ' cr') + sbox('1σ TO EXPIRY', '±' + n2(d.sigmaMove, 0)) + '</div>';
+      // net-gamma curve (spot ±6%)
+      var cv = d.curve, W = 340, H = 96, xs = cv.map(function(p) { return p[0]; }), ys = cv.map(function(p) { return p[1]; });
+      var x0 = Math.min.apply(null, xs), x1 = Math.max.apply(null, xs), y0 = Math.min.apply(null, ys.concat([0])), y1 = Math.max.apply(null, ys.concat([0]));
+      var px = function(x) { return 6 + (x - x0) / (x1 - x0 || 1) * (W - 12); }, py = function(y) { return 6 + (y1 - y) / (y1 - y0 || 1) * (H - 12); };
+      h += '<div class="mv-lbl" style="margin:10px 0 3px">NET GAMMA vs SPOT (above the zero line = stabilising, below = amplifying)</div><svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;max-width:520px;height:auto;background:#faf8f3;border:1px solid #e6e1d6;border-radius:8px">' +
+        '<line x1="6" x2="' + (W - 6) + '" y1="' + py(0) + '" y2="' + py(0) + '" stroke="#a39e8e" stroke-dasharray="3 3"/>' +
+        '<polyline fill="none" stroke="' + col + '" stroke-width="2" points="' + cv.map(function(p) { return px(p[0]).toFixed(1) + ',' + py(p[1]).toFixed(1); }).join(' ') + '"/>' +
+        '<line x1="' + px(d.spot) + '" x2="' + px(d.spot) + '" y1="4" y2="' + (H - 4) + '" stroke="#1d1b16" stroke-width="1.5"/><text x="' + (px(d.spot) + 3) + '" y="12" font-size="9" fill="#1d1b16">spot</text>' +
+        (d.flip != null ? '<line x1="' + px(d.flip) + '" x2="' + px(d.flip) + '" y1="4" y2="' + (H - 4) + '" stroke="#b8651b" stroke-dasharray="4 2"/><text x="' + (px(d.flip) + 3) + '" y="24" font-size="9" fill="#b8651b">flip</text>' : '') + '</svg>';
+      var mx = Math.max.apply(null, d.strikes.map(function(s) { return Math.max(Math.abs(s.call), Math.abs(s.put)); })) || 1;
+      h += '<div class="mv-lbl" style="margin:10px 0 3px">GAMMA BY STRIKE (Rs crore per 1% move; calls positive, puts negative)</div><div class="mv-tf-table-wrap"><table class="mv-tf-table"><thead><tr><th>Strike</th><th>Call GEX</th><th>Put GEX</th><th>Net</th><th style="min-width:150px">Profile</th></tr></thead><tbody>' +
+        d.strikes.slice().reverse().map(function(s) {
+          var cw = Math.abs(s.call) / mx * 50, pw = Math.abs(s.put) / mx * 50;
+          return '<tr' + (s.atm ? ' style="font-weight:700;background:#f3f1ea"' : '') + '><td>' + n2(s.strike, 0) + (s.strike === d.callWall ? ' ▲' : '') + (s.strike === d.putWall ? ' ▼' : '') + (s.strike === d.magnet ? ' ●' : '') + '</td><td class="mv-bias-bull">' + n2(s.call, 1) + '</td><td class="mv-bias-bear">' + n2(s.put, 1) + '</td><td><b>' + (s.net >= 0 ? '+' : '') + n2(s.net, 1) + '</b></td>' +
+            '<td><div style="display:flex;align-items:center;height:9px"><div style="width:50%;display:flex;justify-content:flex-end"><span style="display:block;height:9px;width:' + pw.toFixed(1) + '%;background:#c0392b;opacity:.8"></span></div><div style="width:50%"><span style="display:block;height:9px;width:' + (cw * 2).toFixed(1) + '%;background:#1a7f4b;opacity:.8"></span></div></div></td></tr>';
+        }).join('') + '</tbody></table></div><div style="font-size:11px;color:#8a8474;margin-top:2px">▲ call-gamma wall · ▼ put-gamma wall · ● gamma magnet (largest gross gamma)</div>';
+      h += '<div class="mv-lbl" style="margin:10px 0 3px">DEALER HEDGE FLOW IF SPOT MOVES (exact change in dealer delta)</div><div class="mv-tf-table-wrap"><table class="mv-tf-table"><thead><tr><th>Move</th><th>Spot</th><th>Dealers must</th><th>Notional (Rs cr)</th><th>Net GEX there</th></tr></thead><tbody>' +
+        d.ladder.map(function(l) { return '<tr><td>' + (l.move >= 0 ? '+' : '') + l.move + '%</td><td>' + n2(l.spot) + '</td><td class="' + (l.action === 'BUY' ? 'mv-bias-bull' : 'mv-bias-bear') + '"><b>' + l.action + '</b></td><td>' + Math.abs(l.flowCr).toLocaleString() + '</td><td>' + fmtCr(l.net) + '</td></tr>'; }).join('') + '</tbody></table></div>';
+      h += '<div class="mv-lbl" style="margin:12px 0 2px">ENTRY / SL / TP FROM THE GAMMA LEVELS</div>' + planCards(d.plans) + optCards(d);
+      return h + '<div style="margin-top:10px">' + commentsHtml(d.comments) + '</div>';
+    }
     function runExtra(kind, btn) {
-      var out = document.getElementById({ quant: 'mvQuantOut', pred: 'mvPredOut', overall: 'mvOverallOut', algo: 'mvAlgoOut', sent: 'mvSentOut', flow: 'mvFlowOut', plan: 'mvPlanOut', bt: 'mvBtOut', sr: 'mvSrOut', rs: 'mvRsOut', mc: 'mvMcOut', vf: 'mvVfOut', se: 'mvSeOut', pa: 'mvPaOut', gp: 'mvGpOut', gs: 'mvGsOut', oc: 'mvOcOut', ev: 'mvEvOut', iv: 'mvIvOut', of: 'mvOfOut', mp: 'mvMpOut', ar: 'mvArOut', sc: 'mvScOut', hf: 'mvHfOut', ps: 'mvPsOut' }[kind]);
+      var out = document.getElementById({ quant: 'mvQuantOut', pred: 'mvPredOut', overall: 'mvOverallOut', algo: 'mvAlgoOut', sent: 'mvSentOut', flow: 'mvFlowOut', plan: 'mvPlanOut', bt: 'mvBtOut', sr: 'mvSrOut', rs: 'mvRsOut', mc: 'mvMcOut', vf: 'mvVfOut', se: 'mvSeOut', pa: 'mvPaOut', gp: 'mvGpOut', gs: 'mvGsOut', oc: 'mvOcOut', ev: 'mvEvOut', iv: 'mvIvOut', of: 'mvOfOut', mf: 'mvMfOut', gx: 'mvGxOut', mp: 'mvMpOut', ar: 'mvArOut', sc: 'mvScOut', hf: 'mvHfOut', ps: 'mvPsOut' }[kind]);
       if (!curTv) { out.innerHTML = '<div class="mv-unavail">Run Analyse first.</div>'; return; }
-      out.innerHTML = '<div class="mv-unavail">' + ({ quant: 'Running quant analysis…', pred: 'Building predictions…', overall: 'Combining all analyses…', algo: 'Identifying the active algorithm…', sent: 'Reading sentiment (ratings, news, volatility)…', flow: 'Analysing order flow…', plan: 'Building the trade plan from every analysis…', bt: 'Replaying the plan over historical candles…', sr: 'Mapping support and resistance…', rs: 'Comparing with benchmarks…', mc: 'Simulating 3,000 price paths…', vf: 'Fitting the volatility model…', se: 'Computing seasonality…', pa: 'Scanning candlestick and chart patterns…', gp: 'Analysing gaps…', gs: 'Simulating delta-hedged straddles…', oc: 'Reading the option chain (OI, IV, max pain)…', ev: 'Building the event calendar…', iv: 'Loading several expiries and building the IV surface…', of: 'Measuring OI build-up and unwinding…', mp: 'Scanning sessions for pump-and-dump footprints…', ar: 'Measuring basis, parity, basket gaps and market-making edge…', sc: 'Scanning 5m scalp setups and backtesting them…', hf: 'Measuring micro-structure on 1-minute bars…', ps: 'Sizing the position…' }[kind]) + ' (fetches 5 timeframes, can take ~20s)</div>';
+      out.innerHTML = '<div class="mv-unavail">' + ({ quant: 'Running quant analysis…', pred: 'Building predictions…', overall: 'Combining all analyses…', algo: 'Identifying the active algorithm…', sent: 'Reading sentiment (ratings, news, volatility)…', flow: 'Analysing order flow…', plan: 'Building the trade plan from every analysis…', bt: 'Replaying the plan over historical candles…', sr: 'Mapping support and resistance…', rs: 'Comparing with benchmarks…', mc: 'Simulating 3,000 price paths…', vf: 'Fitting the volatility model…', se: 'Computing seasonality…', pa: 'Scanning candlestick and chart patterns…', gp: 'Analysing gaps…', gs: 'Simulating delta-hedged straddles…', oc: 'Reading the option chain (OI, IV, max pain)…', ev: 'Building the event calendar…', iv: 'Loading several expiries and building the IV surface…', of: 'Measuring OI build-up and unwinding…', mf: 'Building the volume profile, delta and futures OI flow…', gx: 'Computing dealer gamma exposure by strike…', mp: 'Scanning sessions for pump-and-dump footprints…', ar: 'Measuring basis, parity, basket gaps and market-making edge…', sc: 'Scanning 5m scalp setups and backtesting them…', hf: 'Measuring micro-structure on 1-minute bars…', ps: 'Sizing the position…' }[kind]) + ' (fetches 5 timeframes, can take ~20s)</div>';
       if (kind === 'ps' && !(parseFloat(document.getElementById('mvPsCap').value) > 0)) { out.innerHTML = '<div class="mv-unavail">Enter your trading capital first.</div>'; return; }
       btn.disabled = true;
-      fetch('/api/dashboard/' + ({ quant: 'quant', pred: 'predict', overall: 'overall', algo: 'algo', sent: 'sentiment', flow: 'orderflow', plan: 'tradeplan', bt: 'backtest', sr: 'srmap', rs: 'relstrength', mc: 'mcone', vf: 'volforecast', se: 'seasonality', pa: 'patterns', gp: 'gaps', gs: 'gammascalp', oc: 'optionchain', ev: 'events', iv: 'ivsurface', of: 'oiflow', mp: 'manipulation', ar: 'arbitrage', sc: 'scalping', hf: 'hft', ps: 'possize' }[kind]) + '?tv=' + encodeURIComponent(curTv) +
-        (kind === 'ps' ? psQuery() : '') + (kind === 'oc' ? '&exp=' + encodeURIComponent(document.getElementById('mvOcExp').value) : '') +
+      fetch('/api/dashboard/' + ({ quant: 'quant', pred: 'predict', overall: 'overall', algo: 'algo', sent: 'sentiment', flow: 'orderflow', plan: 'tradeplan', bt: 'backtest', sr: 'srmap', rs: 'relstrength', mc: 'mcone', vf: 'volforecast', se: 'seasonality', pa: 'patterns', gp: 'gaps', gs: 'gammascalp', oc: 'optionchain', ev: 'events', iv: 'ivsurface', of: 'oiflow', mf: 'mprofile', gx: 'gex', mp: 'manipulation', ar: 'arbitrage', sc: 'scalping', hf: 'hft', ps: 'possize' }[kind]) + '?tv=' + encodeURIComponent(curTv) +
+        (kind === 'ps' ? psQuery() : '') + ((kind === 'oc' || kind === 'gx') ? '&exp=' + encodeURIComponent(document.getElementById('mvOcExp').value) : '') +
         ((kind === 'gs' && document.getElementById('mvGsIv') && document.getElementById('mvGsIv').value) ? '&iv=' + encodeURIComponent(document.getElementById('mvGsIv').value) : '') +
         ((kind === 'mc' && curPlan && curPlan.side) ? '&side=' + curPlan.side + '&entry=' + curPlan.entry + '&sl=' + curPlan.sl + '&tp1=' + curPlan.tp1 + '&tp2=' + curPlan.tp2 : ''))
         .then(function(r) { return r.json(); }).then(function(d) {
           btn.disabled = false;
           if (!d || !d.success) { out.innerHTML = '<div class="mv-unavail">' + esc((d && d.error) || 'Failed') + '</div>'; return; }
-          out.innerHTML = ({ quant: renderQuant, pred: renderPred, algo: renderAlgo, sent: renderSent, flow: renderFlow, plan: renderPlan, bt: renderBt, sr: renderSr, rs: renderRs, mc: renderMc, vf: renderVf, se: renderSe, pa: renderPa, gp: renderGp, gs: renderGs, oc: renderOc, ev: renderEv, iv: renderIv, of: renderOf, mp: renderMp, ar: renderAr, sc: renderSc, hf: renderHf, ps: renderPs, overall: renderOverall }[kind])(d);
+          out.innerHTML = ({ quant: renderQuant, pred: renderPred, algo: renderAlgo, sent: renderSent, flow: renderFlow, plan: renderPlan, bt: renderBt, sr: renderSr, rs: renderRs, mc: renderMc, vf: renderVf, se: renderSe, pa: renderPa, gp: renderGp, gs: renderGs, oc: renderOc, ev: renderEv, iv: renderIv, of: renderOf, mf: renderMf, gx: renderGx, mp: renderMp, ar: renderAr, sc: renderSc, hf: renderHf, ps: renderPs, overall: renderOverall }[kind])(d);
         }).catch(function() { btn.disabled = false; out.innerHTML = '<div class="mv-unavail">Network error.</div>'; });
     }
     var qBtn = document.getElementById('mvQuantBtn'), pBtn = document.getElementById('mvPredBtn');
@@ -29215,7 +29942,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     if (fBtn) fBtn.addEventListener('click', function() { runExtra('flow', fBtn); });
     var plBtn = document.getElementById('mvPlanBtn'), pdfBtn = document.getElementById('mvPdfBtn');
     if (plBtn) plBtn.addEventListener('click', function() { runExtra('plan', plBtn); });
-    [['mvBtBtn', 'bt'], ['mvSrBtn', 'sr'], ['mvRsBtn', 'rs'], ['mvMcBtn', 'mc'], ['mvVfBtn', 'vf'], ['mvSeBtn', 'se'], ['mvPaBtn', 'pa'], ['mvGpBtn', 'gp'], ['mvGsBtn', 'gs'], ['mvOcBtn', 'oc'], ['mvEvBtn', 'ev'], ['mvIvBtn', 'iv'], ['mvOfBtn', 'of'], ['mvMpBtn', 'mp'], ['mvArBtn', 'ar'], ['mvScBtn', 'sc'], ['mvHfBtn', 'hf'], ['mvPsBtn', 'ps']].forEach(function(x) {
+    [['mvBtBtn', 'bt'], ['mvSrBtn', 'sr'], ['mvRsBtn', 'rs'], ['mvMcBtn', 'mc'], ['mvVfBtn', 'vf'], ['mvSeBtn', 'se'], ['mvPaBtn', 'pa'], ['mvGpBtn', 'gp'], ['mvGsBtn', 'gs'], ['mvOcBtn', 'oc'], ['mvEvBtn', 'ev'], ['mvIvBtn', 'iv'], ['mvOfBtn', 'of'], ['mvMfBtn', 'mf'], ['mvGxBtn', 'gx'], ['mvMpBtn', 'mp'], ['mvArBtn', 'ar'], ['mvScBtn', 'sc'], ['mvHfBtn', 'hf'], ['mvPsBtn', 'ps']].forEach(function(x) {
       var b = document.getElementById(x[0]);
       if (b) b.addEventListener('click', function() { runExtra(x[1], b); });
     });
