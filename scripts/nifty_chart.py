@@ -11907,6 +11907,402 @@ def dashboard_pt_stop():
     _pt_save()
     return jsonify({'success': True, 'state': _pt_view(st)})
 
+# --- Common paper-trading robot: scans Crypto / Gold / US oil with all the models and trades them with USD capital (simulated). ---
+_CX_WATCH = [
+    {'tv': 'BINANCE:BTCUSDT', 'name': 'Bitcoin', 'kind': 'crypto', 'cluster': 'CRYPTO', 'step': 0.001},
+    {'tv': 'BINANCE:ETHUSDT', 'name': 'Ethereum', 'kind': 'crypto', 'cluster': 'CRYPTO', 'step': 0.01},
+    {'tv': 'OANDA:XAUUSD', 'name': 'Gold', 'kind': 'metal', 'cluster': 'GOLD', 'step': 0.01},
+    {'tv': 'TVC:USOIL', 'name': 'US oil (WTI)', 'kind': 'energy', 'cluster': 'OIL', 'step': 0.1},
+]
+_CX_META = {w['tv']: w for w in _CX_WATCH}
+_CX_FEES = {'crypto': (0.0005, 0.0003), 'metal': (0.0002, 0.0002), 'energy': (0.0003, 0.0003)}   # (fee, slippage) per side as a fraction of notional
+_CX_CFG = {'riskPct': 1.0, 'maxNotional': 1.0, 'maxTotal': 2.0, 'dayLossPct': 3.0, 'maxTrades': 8, 'maxPos': 3, 'scan': 300, 'holdHrs': 8, 'maxHoldHrs': 24, 'fresh': 1500}
+_CX = {}
+_CX_LOCK = _threading.RLock()
+_CX_THREADS = {}
+_CX_LOADED = [False]
+
+def _dash_spotscan(tv):
+    """All-model directional read for a 24h market (crypto / gold / oil): LONG or SHORT with Entry / SL / TP in price terms."""
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+    def safe(fn, *a):
+        try:
+            r = fn(*a)
+        except Exception:
+            return None
+        return None if (r is None or (isinstance(r, dict) and r.get('error'))) else r
+    meta = _CX_META.get(tv) or {'kind': 'crypto', 'name': tv}
+    with _TPE(max_workers=8) as ex:
+        jobs = {'ov': ex.submit(safe, _dash_overall, tv), 'mf': ex.submit(safe, _dash_mprofile, tv), 'of': ex.submit(safe, _dash_orderflow, tv), 'sc': ex.submit(safe, _dash_scalping, tv),
+                'c15': ex.submit(safe, _dash_candles, tv, '15m'), 'h1': ex.submit(safe, _dash_candles, tv, '1h'), 'd1': ex.submit(safe, _dash_candles, tv, '1d'), 'c5': ex.submit(safe, _dash_candles, tv, '5m')}
+        R = {k: f.result() for k, f in jobs.items()}
+    c15, h1, d1, c5 = R['c15'], R['h1'], R['d1'], R['c5']
+    if not c5 or not h1 or len(h1) < 30 or not d1 or len(d1) < 30:
+        return {'error': 'Not enough candles for ' + tv}
+    spot = c5[-1]['close']
+    age = _zd_time.time() - c5[-1]['time']
+    atr_h = (_bt_atr_series(h1)[-1] if len(h1) > 20 else 0.0) or spot * 0.004
+    atr_d = (_bt_atr_series(d1)[-1] if len(d1) > 20 else 0.0) or spot * 0.015
+    comps = []; missing = []
+    def add(name, score, w, why):
+        comps.append({'name': name, 'score': round(_ob_clamp(score), 2), 'w': w, 'why': why})
+    ov = R['ov']
+    if ov:
+        add('Multi-timeframe analysis (5 timeframes + quant + prediction)', ov['score'] / 0.6, 2.0, '%s, conviction %s%% (score %+.2f)' % (ov['bias'], ov['conviction'], ov['score']))
+    else:
+        missing.append('Multi-timeframe analysis')
+    tn = {1: 'up', -1: 'down', 0: 'flat'}
+    t15, t1h, t1d = (_sc_trend(c15) if c15 else 0), _sc_trend(h1), _sc_trend(d1)
+    add('Trend alignment (EMA 9 vs 21)', 0.25 * t15 + 0.40 * t1h + 0.35 * t1d, 1.5, '15m %s, 1h %s, 1d %s' % (tn[t15], tn[t1h], tn[t1d]))
+    cl_d = [c['close'] for c in d1]
+    dr = [math.log(cl_d[i] / cl_d[i - 1]) for i in range(max(1, len(cl_d) - 40), len(cl_d)) if cl_d[i - 1] > 0]
+    sd = (sum((x - sum(dr) / len(dr)) ** 2 for x in dr) / max(1, len(dr) - 1)) ** 0.5 if dr else 0.0
+    r10 = cl_d[-1] / cl_d[-11] - 1 if len(cl_d) > 11 else 0.0
+    z10 = r10 / (sd * 10 ** 0.5) if sd else 0.0
+    rsi = _ob_rsi([c['close'] for c in h1])
+    rs_s = 0.0 if rsi is None else (-0.3 if rsi >= 75 else (0.5 if rsi >= 58 else (0.3 if rsi <= 25 else (-0.5 if rsi <= 42 else 0.0))))
+    add('Momentum (10-day return, 1h RSI)', 0.65 * _ob_clamp(z10 / 2.0) + 0.35 * rs_s, 1.0, '10-day move %+.1f%% (%+.1f sigma)%s' % (r10 * 100, z10, (', 1h RSI %.0f' % rsi) if rsi is not None else ''))
+    pd_ = d1[-2]; pdh, pdl = pd_['high'], pd_['low']
+    if spot > pdh:
+        st_s, st_w = 0.8, 'above the previous-day high %.2f' % pdh
+    elif spot < pdl:
+        st_s, st_w = -0.8, 'below the previous-day low %.2f' % pdl
+    else:
+        st_s = (spot - (pdh + pdl) / 2) / max((pdh - pdl) / 2, 1e-9) * 0.5; st_w = 'inside the previous-day range %.2f - %.2f' % (pdl, pdh)
+    add('Day-range structure', st_s, 0.8, 'price is ' + st_w)
+    if R['mf']:
+        add('Market profile & volume flow', R['mf']['score'] * 1.5, 1.2, '%s (score %+.2f)' % (R['mf']['bias'], R['mf']['score']))
+    else:
+        missing.append('Market profile & volume flow')
+    of = R['of']
+    if of and not of.get('noVolume'):
+        add('Order flow (delta / control)', of['score'] * 1.5, 1.0, '%s (score %+.2f)' % (of.get('control', ''), of['score']))
+    sc = R['sc']
+    if sc:
+        add('Scalping setups (5m)', (0.7 if sc['bias'] == 'BULLISH' else (-0.7 if sc['bias'] == 'BEARISH' else 0.0)) * (1.0 if sc.get('active') else 0.6), 0.8, '5m bias %s%s' % (sc['bias'].lower(), ', a setup is live' if sc.get('active') else ''))
+    wsum = sum(c['w'] for c in comps)
+    S = sum(c['score'] * c['w'] for c in comps) / wsum if wsum else 0.0
+    sig = [c for c in comps if abs(c['score']) >= 0.1]
+    agree = (sum(c['w'] for c in sig if c['score'] * S > 0) / sum(c['w'] for c in sig)) if (sig and S) else 0.0
+    conv = abs(S)
+    sg = 1 if S > 0 else (-1 if S < 0 else (t1h or t1d or 1))
+    # ---- price plan: swing / ATR stop, TP1 1.6R, TP2 3R ----
+    swing = (min(c['low'] for c in h1[-8:]) if sg > 0 else max(c['high'] for c in h1[-8:]))
+    sl = swing - sg * 0.2 * atr_h
+    if not (0.6 * atr_h <= (spot - sl) * sg <= 2.2 * atr_h):
+        sl = spot - sg * max(1.2 * atr_h, 0.3 * atr_d)
+    dist = (spot - sl) * sg
+    plan = {'side': 'LONG' if sg > 0 else 'SHORT', 'entry': spot, 'sl': sl, 'tp1': spot + sg * 1.6 * dist, 'tp2': spot + sg * 3.0 * dist, 'risk': dist, 'atr': atr_h}
+    # ---- suitability ----
+    suit = []
+    def sadd(name, s, w, why):
+        suit.append({'name': name, 'score': round(_ob_clamp(s, 0, 1), 2), 'w': w, 'why': why})
+    er = _ob_er(h1)
+    if er is not None:
+        sadd('Trend efficiency (moving vs chopping)', _ob_clamp((er - 0.1) / 0.35, 0, 1), 1.5, '1h efficiency ratio %.2f (%s)' % (er, 'clean trend' if er >= 0.35 else ('mixed' if er >= 0.18 else 'choppy - stops get hunted')))
+    fee, slip = _CX_FEES.get(meta['kind'], (0.0005, 0.0003))
+    rt_bps = 2 * (fee + slip) * 1e4; risk_bps = dist / spot * 1e4; cost_r = rt_bps / risk_bps if risk_bps else 9
+    sadd('Costs versus stop size', _ob_clamp(1 - (cost_r - 0.1) / 0.25, 0, 1), 1.5, 'round-trip cost %.0f bps against a %.0f bps stop = %.0f%% of 1R' % (rt_bps, risk_bps, cost_r * 100))
+    rv = _ob_rv(d1)
+    if rv:
+        atr_pct = atr_d / spot * 100
+        sadd('Volatility is tradable', 1.0 if 0.5 <= atr_pct <= 6 else 0.4, 1.0, 'daily ATR %.2f%% of price, 20-day realised vol %.0f%%' % (atr_pct, rv))
+    fresh = age <= _CX_CFG['fresh']
+    sadd('Market is open (live bars)', 1.0 if fresh else 0.0, 1.0, 'latest 5m bar is %.0f minutes old%s' % (age / 60.0, '' if fresh else ' - market closed or feed stale'))
+    sw = sum(x['w'] for x in suit)
+    suit_score = round(100.0 * sum(x['score'] * x['w'] for x in suit) / sw) if sw else 50
+    if conv >= 0.25 and agree >= 0.60 and suit_score >= 45:
+        grade = 'STRONG' if (suit_score >= 60 and conv >= 0.40 and agree >= 0.70) else 'ENTER'
+    elif conv >= 0.15:
+        grade = 'WAIT'
+    else:
+        grade = 'NO TRADE'
+    active = grade in ('STRONG', 'ENTER') and fresh
+    verdict = '%s %s: direction %+.2f, %.0f%% of model weight agrees, suitability %d/100%s.' % (grade, plan['side'] if grade != 'NO TRADE' else '', S, agree * 100, suit_score, '' if fresh else ' (market closed)')
+    return {'tv': tv, 'name': meta['name'], 'grade': grade, 'active': active, 'side': plan['side'], 'dirScore': round(S, 2), 'agreement': round(agree * 100), 'suitability': suit_score, 'spot': spot, 'plan': plan,
+            'models': comps, 'suit': suit, 'missing': missing, 'fresh': fresh, 'verdict': verdict.replace('  ', ' '), 'atrH': atr_h, 'atrD': atr_d}
+
+def _cx_path():
+    return os.path.join(os.path.dirname(_tg_cfg_path()), 'paper_trades_cx.json')
+
+def _cx_now():
+    return _tg_now_ist()
+
+def _cx_save():
+    try:
+        import json as _j
+        tmp = _cx_path() + '.tmp'
+        with _CX_LOCK:
+            blob = _j.dumps({str(k): v for k, v in _CX.items()})
+        with open(tmp, 'w', encoding='utf-8') as fh:
+            fh.write(blob)
+        os.replace(tmp, _cx_path())
+    except Exception:
+        pass
+
+def _cx_log(st, msg):
+    st['log'].append({'t': _cx_now().strftime('%d-%b %H:%M:%S'), 'm': msg})
+    del st['log'][:-150]
+
+def _cx_equity(st):
+    eq = st['capital'] + st['realized']
+    for p in st['pos'].values():
+        eq += (p['mark'] - p['fill']) * p['units'] * p['sg'] - p['entryChg'] * (p['units'] / p['units0'])
+    return eq
+
+def _cx_notional(st):
+    return sum(p['mark'] * p['units'] for p in st['pos'].values())
+
+def _cx_close(st, sym, units, price, reason):
+    """Close `units` of the position in `sym` at `price` (adverse slippage + fees applied)."""
+    p = st['pos'][sym]; meta = _CX_META[sym]
+    fee, slip = _CX_FEES[meta['kind']]
+    fill = price * (1 - slip) if p['sg'] > 0 else price * (1 + slip)
+    chg = fee * fill * units
+    share = units / p['units0']
+    pnl = (fill - p['fill']) * units * p['sg'] - chg - p['entryChg'] * share
+    st['realized'] += pnl
+    st['dayPnl'] += pnl
+    p['legs'].append({'units': units, 'price': round(fill, 4), 'reason': reason, 'pnl': round(pnl, 2)})
+    p['units'] = round(p['units'] - units, 8)
+    _cx_log(st, 'CLOSE %s %s %s units at %.4f - %s (P&L %+.2f)' % (p['side'], meta['name'], ('%g' % units), fill, reason, pnl))
+    if p['units'] <= meta['step'] * 0.01:
+        tot = sum(x['pnl'] for x in p['legs'])
+        wq = sum(x['units'] * x['price'] for x in p['legs']) / float(sum(x['units'] for x in p['legs']))
+        st['trades'].append({'open': p['openT'], 'close': _cx_now().strftime('%d-%b %H:%M'), 'name': meta['name'], 'side': p['side'], 'units': p['units0'], 'entry': round(p['fill'], 4), 'exit': round(wq, 4),
+                             'pnl': round(tot, 2), 'r': round(tot / max(p['risk0'], 1e-9), 2), 'reason': ' / '.join(x['reason'] for x in p['legs']), 'grade': p['grade']})
+        del st['pos'][sym]
+        if tot < 0:
+            st['cool'][sym] = _zd_time.time() + 30 * 60
+
+def _cx_manage(st, sym):
+    p = st['pos'][sym]; meta = _CX_META[sym]
+    cs = _dash_candles(sym, '5m')
+    if not cs:
+        return
+    sg = p['sg']
+    for b in [b for b in cs if b['time'] > p['lastBar']]:
+        hit_stop = (b['low'] <= p['stop']) if sg > 0 else (b['high'] >= p['stop'])
+        if hit_stop:
+            gapped = (b['open'] < p['stop']) if sg > 0 else (b['open'] > p['stop'])
+            return _cx_close(st, sym, p['units'], b['open'] if gapped else p['stop'], ('stop %.4f' if not p['tp1Hit'] else 'trailing / breakeven stop %.4f') % p['stop'])
+        hi = b['high'] if sg > 0 else b['low']
+        if sg * (hi - p['tp2']) >= 0:
+            return _cx_close(st, sym, p['units'], p['tp2'], 'target 2 (%.4f)' % p['tp2'])
+        if not p['tp1Hit'] and sg * (hi - p['tp1']) >= 0:
+            p['tp1Hit'] = True
+            half = math.floor(p['units'] / 2.0 / meta['step']) * meta['step']
+            if half >= meta['step']:
+                _cx_close(st, sym, round(half, 8), p['tp1'], 'target 1 (%.4f) - half sold' % p['tp1'])
+                p = st['pos'][sym]
+            p['stop'] = p['fill']
+            _cx_log(st, 'Stop on %s moved to cost %.4f' % (meta['name'], p['stop']))
+            p['hw'] = hi
+        elif p['tp1Hit']:
+            p['hw'] = hi if sg * (hi - p['hw']) > 0 else p['hw']
+            tr = p['hw'] - sg * p['atr']
+            if sg * (tr - p['stop']) > 0:
+                p['stop'] = tr
+    if len(cs) >= 2:
+        p['lastBar'] = cs[-2]['time']
+    p['mark'] = cs[-1]['close']
+    held = _zd_time.time() - p['openTs']
+    r_now = (p['mark'] - p['fill']) * sg / max(p['risk0'] / p['units0'], 1e-9)
+    if held > _CX_CFG['maxHoldHrs'] * 3600:
+        _cx_close(st, sym, p['units'], p['mark'], 'maximum hold time')
+    elif held > _CX_CFG['holdHrs'] * 3600 and not p['tp1Hit'] and r_now < 0.2:
+        _cx_close(st, sym, p['units'], p['mark'], 'time stop - no progress')
+
+def _cx_scan_and_trade(st):
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+    now = _zd_time.time()
+    st['lastScan'] = now
+    with _TPE(max_workers=4) as ex:
+        futs = {w['tv']: ex.submit(_dash_spotscan, w['tv']) for w in _CX_WATCH}
+        res = {}
+        for k, f in futs.items():
+            try:
+                res[k] = f.result()
+            except Exception as e:
+                res[k] = {'error': str(e)[:80]}
+    cands = []
+    for w in _CX_WATCH:
+        sym = w['tv']; r = res.get(sym)
+        if not r or r.get('error'):
+            st['scans'][sym] = {'name': w['name'], 'verdict': (r or {}).get('error', 'no data'), 't': _cx_now().strftime('%H:%M:%S'), 'grade': 'ERROR'}
+            continue
+        st['scans'][sym] = {'name': w['name'], 't': _cx_now().strftime('%H:%M:%S'), 'grade': r['grade'], 'side': r['side'], 'dir': r['dirScore'], 'agree': r['agreement'], 'suit': r['suitability'], 'fresh': r['fresh'],
+                            'spot': r['spot'], 'verdict': r['verdict']}
+        p = st['pos'].get(sym)
+        if p:
+            r_now = (p['mark'] - p['fill']) * p['sg'] / max(p['risk0'] / p['units0'], 1e-9)
+            if r['active'] and r['side'] != p['side'] and r_now < 0.5:
+                _cx_close(st, sym, p['units'], p['mark'], 'signal reversed to %s' % r['side'])
+            continue
+        if not r['active'] or r['suitability'] < 50:
+            st['pending'].pop(sym, None)
+            continue
+        pend = st['pending'].get(sym)
+        if not pend or pend['side'] != r['side'] or now - pend['ts'] > 1200:
+            st['pending'][sym] = {'side': r['side'], 'ts': now}
+            _cx_log(st, '%s: %s %s signal - waiting for the next scan to confirm' % (w['name'], r['grade'], r['side']))
+            continue
+        cands.append((abs(r['dirScore']) * r['agreement'], w, r))
+    for _k, w, r in sorted(cands, key=lambda x: -x[0]):
+        sym = w['tv']
+        if st['halted'] or st['tradesToday'] >= _CX_CFG['maxTrades'] or len(st['pos']) >= _CX_CFG['maxPos'] or now < st['cool'].get(sym, 0):
+            continue
+        if any(_CX_META[s]['cluster'] == w['cluster'] for s in st['pos']):
+            _cx_log(st, '%s: signal skipped - a %s position is already open (correlated)' % (w['name'], w['cluster'].lower()))
+            continue
+        eq = _cx_equity(st)
+        fee, slip = _CX_FEES[w['kind']]
+        sg = 1 if r['side'] == 'LONG' else -1
+        pl = r['plan']
+        fill = pl['entry'] * (1 + slip) if sg > 0 else pl['entry'] * (1 - slip)
+        dist = abs(fill - pl['sl'])
+        if dist <= 0:
+            continue
+        units = (eq * _CX_CFG['riskPct'] / 100.0) / dist
+        room = max(min(eq * _CX_CFG['maxNotional'], eq * _CX_CFG['maxTotal'] - _cx_notional(st)), 0.0)
+        units = min(units, room / fill)
+        units = math.floor(units / w['step']) * w['step']
+        if units < w['step'] or units * fill < 20:
+            _cx_log(st, '%s: signal skipped - position would be too small for the capital' % w['name'])
+            continue
+        chg = fee * fill * units
+        cs = _dash_candles(sym, '5m')
+        st['pos'][sym] = {'name': w['name'], 'side': r['side'], 'sg': sg, 'units': round(units, 8), 'units0': round(units, 8), 'fill': fill, 'entryChg': chg, 'sl': pl['sl'], 'stop': pl['sl'], 'tp1': pl['tp1'], 'tp2': pl['tp2'],
+                          'tp1Hit': False, 'atr': pl['atr'], 'hw': fill, 'mark': fill, 'lastBar': cs[-1]['time'] if cs else 0, 'openT': _cx_now().strftime('%d-%b %H:%M'), 'openTs': now, 'legs': [], 'risk0': dist * units,
+                          'grade': r['grade'], 'dir': r['dirScore'], 'agree': r['agreement'], 'suit': r['suitability'], 'why': [m_['name'].split(' (')[0] for m_ in r['models'] if m_['score'] * sg >= 0.1][:6]}
+        st['pending'].pop(sym, None); st['tradesToday'] += 1
+        _cx_log(st, 'OPEN %s %s %g units at %.4f (SL %.4f, TP1 %.4f, TP2 %.4f, risk $%.2f) - %s, direction %+.2f, %d%% agreement, suitability %d. Supported by: %s' % (
+            r['side'], w['name'], units, fill, pl['sl'], pl['tp1'], pl['tp2'], dist * units, r['grade'], r['dirScore'], r['agreement'], r['suitability'], ', '.join(st['pos'][sym]['why'][:4]) or 'n/a'))
+
+def _cx_step(st):
+    now = _cx_now(); day = __import__('datetime').datetime.fromtimestamp(_zd_time.time(), __import__('datetime').timezone.utc).strftime('%Y-%m-%d')
+    if st['dayKey'] != day:
+        st['dayKey'] = day; st['dayStart'] = _cx_equity(st); st['dayPnl'] = 0.0; st['tradesToday'] = 0; st['halted'] = False
+    for sym in list(st['pos']):
+        _cx_manage(st, sym)
+    if not st['halted'] and st['dayPnl'] <= -st['dayStart'] * _CX_CFG['dayLossPct'] / 100.0:
+        st['halted'] = True; _cx_log(st, 'Daily loss limit reached (%.2f) - no new entries until 00:00 UTC' % st['dayPnl'])
+    if _zd_time.time() - st['lastScan'] >= _CX_CFG['scan']:
+        _cx_scan_and_trade(st)
+    eq = _cx_equity(st)
+    st['status'] = 'halted for the day (loss limit)' if st['halted'] else ('in %d trade(s)' % len(st['pos']) if st['pos'] else 'scanning')
+    st['peak'] = max(st['peak'], eq); st['maxDD'] = max(st['maxDD'], st['peak'] - eq)
+    if not st['curve'] or abs(st['curve'][-1][1] - eq) > 0.01 or _zd_time.time() - st['curve'][-1][0] > 300:
+        st['curve'].append([round(_zd_time.time()), round(eq, 2)]); del st['curve'][:-400]
+    st['updated'] = now.strftime('%d-%b %H:%M:%S')
+
+def _cx_loop(uid):
+    while True:
+        st = _CX.get(uid)
+        if not st or not st.get('running'):
+            break
+        try:
+            _cx_step(st)
+        except Exception as e:
+            _cx_log(st, 'engine error: ' + str(e)[:120])
+        _cx_save()
+        _zd_time.sleep(30)
+    _CX_THREADS.pop(uid, None)
+
+def _cx_ensure(uid):
+    with _CX_LOCK:
+        if not _CX_LOADED[0]:
+            _CX_LOADED[0] = True
+            try:
+                import json as _j
+                with open(_cx_path(), 'r', encoding='utf-8') as fh:
+                    for k, v in (_j.load(fh) or {}).items():
+                        _CX[int(k) if str(k).isdigit() else k] = v
+            except Exception:
+                pass
+        st = _CX.get(uid)
+        if st and st.get('running') and uid not in _CX_THREADS:
+            t = _threading.Thread(target=_cx_loop, args=(uid,), daemon=True, name='paper-cx-%s' % uid)
+            _CX_THREADS[uid] = t
+            t.start()
+        return st
+
+def _cx_view(st):
+    import copy
+    v = None
+    for _i in range(4):
+        try:
+            with _CX_LOCK:
+                v = copy.deepcopy(st)
+            break
+        except RuntimeError:
+            _zd_time.sleep(0.05)
+    if v is None:
+        v = dict(st)
+    tr = v['trades']
+    wins = [t['pnl'] for t in tr if t['pnl'] > 0]; loss = [t['pnl'] for t in tr if t['pnl'] <= 0]
+    gp, gl = sum(wins), -sum(loss)
+    eq = _cx_equity(v)
+    for p in v['pos'].values():
+        p['pnlOpen'] = round((p['mark'] - p['fill']) * p['units'] * p['sg'] + sum(x['pnl'] for x in p['legs']), 2)
+    v['stats'] = {'trades': len(tr), 'wins': len(wins), 'winRate': round(len(wins) / len(tr) * 100) if tr else None, 'profitFactor': round(gp / gl, 2) if gl > 0 else (None if not gp else 999),
+                  'avgR': round(sum(t['r'] for t in tr) / len(tr), 2) if tr else None, 'equity': round(eq, 2), 'pnl': round(eq - v['capital'], 2), 'retPct': round((eq - v['capital']) / v['capital'] * 100, 2),
+                  'maxDD': round(v['maxDD'], 2), 'maxDDPct': round(v['maxDD'] / v['peak'] * 100, 2) if v['peak'] else 0}
+    v['cfg'] = _CX_CFG
+    v['watch'] = [{'tv': w['tv'], 'name': w['name']} for w in _CX_WATCH]
+    return v
+
+@app.route('/api/dashboard/cxtrade/status', methods=['GET'])
+@login_required
+def dashboard_cx_status():
+    st = _cx_ensure(session.get('user_id'))
+    if not st:
+        return jsonify({'success': True, 'exists': False, 'cfg': _CX_CFG, 'watch': [w['name'] for w in _CX_WATCH]})
+    return jsonify({'success': True, 'exists': True, 'state': _cx_view(st)})
+
+@app.route('/api/dashboard/cxtrade/start', methods=['POST'])
+@login_required
+def dashboard_cx_start():
+    uid = session.get('user_id')
+    body = request.get_json(silent=True) or {}
+    try:
+        cap = float(body.get('capital'))
+    except Exception:
+        cap = 0.0
+    if not (100 <= cap <= 1e9):
+        return jsonify({'success': False, 'error': 'Enter capital in USD between 100 and 1,000,000,000.'}), 400
+    old = _cx_ensure(uid)
+    if old and old.get('running'):
+        return jsonify({'success': False, 'error': 'The robot is already running - stop it first.'}), 409
+    with _CX_LOCK:
+        st = {'capital': cap, 'realized': 0.0, 'running': True, 'status': 'starting', 'pos': {}, 'trades': [], 'log': [], 'curve': [[round(_zd_time.time()), cap]], 'peak': cap, 'maxDD': 0.0, 'dayKey': '', 'dayStart': cap,
+              'dayPnl': 0.0, 'tradesToday': 0, 'halted': False, 'pending': {}, 'scans': {}, 'cool': {}, 'lastScan': 0, 'started': _cx_now().strftime('%d-%b %H:%M'), 'updated': ''}
+        _cx_log(st, 'Robot started with $%.2f (simulated) on Bitcoin, Ethereum, Gold and US oil. Risk %.1f%% per trade, max %d open positions, daily loss limit %.0f%%.' % (cap, _CX_CFG['riskPct'], _CX_CFG['maxPos'], _CX_CFG['dayLossPct']))
+        _CX[uid] = st
+    _cx_save()
+    _cx_ensure(uid)
+    return jsonify({'success': True, 'state': _cx_view(st)})
+
+@app.route('/api/dashboard/cxtrade/stop', methods=['POST'])
+@login_required
+def dashboard_cx_stop():
+    uid = session.get('user_id')
+    st = _cx_ensure(uid)
+    if not st:
+        return jsonify({'success': False, 'error': 'No paper-trading account.'}), 404
+    st['running'] = False
+    for sym in list(st['pos']):
+        try:
+            _cx_manage(st, sym)
+        except Exception:
+            pass
+        if sym in st['pos']:
+            _cx_close(st, sym, st['pos'][sym]['units'], st['pos'][sym]['mark'], 'robot stopped by user')
+    st['status'] = 'stopped'
+    _cx_log(st, 'Robot stopped.')
+    _cx_save()
+    return jsonify({'success': True, 'state': _cx_view(st)})
+
 # --- Stocks Investing tab: pick a category (Momentum / Positional F&O /
 # Intraday F&O), rank the universe with the existing _tg_scan logic (same
 # ranking the Telegram alerts + Stocks Bot panel already use), and run the
@@ -29620,6 +30016,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <div id="mvSymbolSuggest" style="display:none;position:absolute;left:0;right:90px;top:100%;z-index:20;margin-top:4px;background:#fff;border:1px solid #e6e1d6;border-radius:8px;box-shadow:0 4px 14px rgba(0,0,0,.12);max-height:280px;overflow-y:auto"></div>
           <button class="mv-analyse-btn" id="mvSymbolGo" type="button">Analyse</button>
         </div>
+        <div style="margin-top:10px;padding-top:10px;border-top:1px solid #e6e1d6"><button class="mv-analyse-btn" id="mvCxBtn" type="button">Paper trade: Crypto / Gold / US oil</button> <span style="font-size:11.5px;color:#8a8474">runs every model on BTC, ETH, gold and WTI and trades them on its own with your USD capital</span></div>
+        <div id="mvCxOut"></div>
       </div>
       <div class="mv-card" id="mvSymbolResult" style="display:none">
         <div class="mv-chain-title" id="mvSymbolTitle">—</div>
@@ -30765,6 +31163,63 @@ HTML_PAGE = r"""<!DOCTYPE html>
       ptTimer = setInterval(function() { if (!document.getElementById('mvPtBody')) { clearInterval(ptTimer); ptTimer = null; return; } ptFetch(); }, 8000);
     }
     (function() { var b = document.getElementById('mvPtBtn'); if (b) b.addEventListener('click', ptOpen); })();
+    var cxTimer = null;
+    function usd(v) { return (v < 0 ? '−' : (v > 0 ? '+' : '')) + '$' + Math.abs(v).toLocaleString(undefined, { maximumFractionDigits: 2, minimumFractionDigits: 2 }); }
+    function cxRender(d) {
+      var body = document.getElementById('mvCxBody'), startB = document.getElementById('mvCxStart'), stopB = document.getElementById('mvCxStop'), cap = document.getElementById('mvCxCap');
+      if (!body) return;
+      if (!d || !d.success) { body.innerHTML = '<div class="mv-unavail">' + esc((d && d.error) || 'Failed') + '</div>'; return; }
+      if (!d.exists) { body.innerHTML = '<div style="font-size:12.5px;color:#5b5648">Enter your capital in USD and press Start. The robot runs every analysis model on ' + esc((d.watch || []).join(', ')) + ', opens long or short positions on its own when the models agree, manages stop-loss / targets / trailing, and books the result. Money is simulated.</div>'; startB.disabled = false; stopB.disabled = true; return; }
+      var s = d.state, st = s.stats, run = s.running;
+      startB.disabled = run; stopB.disabled = !run; cap.disabled = run;
+      var col = st.pnl > 0 ? '#1a7f4b' : (st.pnl < 0 ? '#c0392b' : '#5b5648');
+      var h = '<div style="font-size:15px;font-weight:700;margin:4px 0"><span style="color:' + (run ? '#1a7f4b' : '#8a8474') + '">●</span> ' + esc(run ? s.status : 'stopped') + ' <span style="font-weight:400;font-size:12px;color:#8a8474">· started ' + esc(s.started) + ' · updated ' + esc(s.updated || '—') + '</span></div>' +
+        '<div class="mv-sum-row" style="margin:8px 0;grid-template-columns:repeat(auto-fit,minmax(100px,1fr))">' + sbox('CAPITAL', '$' + s.capital.toLocaleString()) + sbox('EQUITY', '$' + st.equity.toLocaleString(undefined, { maximumFractionDigits: 2 })) +
+        sbox('NET P&amp;L', '<span style="color:' + col + '">' + usd(st.pnl) + ' (' + (st.retPct >= 0 ? '+' : '') + st.retPct + '%)</span>') + sbox('TODAY', usd(s.dayPnl), s.dayPnl >= 0 ? 'buy' : 'short') +
+        sbox('TRADES', st.trades + ' (' + s.tradesToday + ' today)') + sbox('WIN RATE', st.winRate != null ? st.winRate + '%' : '—') + sbox('PROFIT FACTOR', st.profitFactor != null ? st.profitFactor : '—') + sbox('AVG R', st.avgR != null ? st.avgR : '—') +
+        sbox('MAX DRAWDOWN', '$' + st.maxDD.toLocaleString() + ' (' + st.maxDDPct + '%)') + '</div>';
+      var keys = Object.keys(s.pos || {});
+      if (keys.length) h += '<div class="mv-lbl" style="margin:10px 0 3px">OPEN POSITIONS</div><div class="mv-tf-table-wrap"><table class="mv-tf-table"><thead><tr><th>Market</th><th>Side</th><th>Units</th><th>Entry</th><th>Now</th><th>Stop</th><th>TP1</th><th>TP2</th><th>Open P&amp;L</th><th>Opened</th></tr></thead><tbody>' +
+        keys.map(function(k) { var p = s.pos[k]; return '<tr><td style="text-align:left"><b>' + esc(p.name) + '</b></td><td class="' + (p.side === 'LONG' ? 'mv-bias-bull' : 'mv-bias-bear') + '"><b>' + p.side + '</b></td><td>' + p.units + '</td><td>' + n2(p.fill, 4) + '</td><td>' + n2(p.mark, 4) + '</td><td>' + n2(p.stop, 4) + (p.tp1Hit ? ' ⤴' : '') + '</td><td>' + n2(p.tp1, 4) + '</td><td>' + n2(p.tp2, 4) + '</td><td class="' + (p.pnlOpen >= 0 ? 'mv-bias-bull' : 'mv-bias-bear') + '"><b>' + usd(p.pnlOpen) + '</b></td><td>' + esc(p.openT) + '</td></tr>'; }).join('') + '</tbody></table></div>';
+      var sk = Object.keys(s.scans || {});
+      if (sk.length) h += '<div class="mv-lbl" style="margin:10px 0 3px">LATEST SCAN OF EACH MARKET</div><div class="mv-tf-table-wrap"><table class="mv-tf-table"><thead><tr><th>Market</th><th>Time</th><th>Read</th><th>Direction</th><th>Agreement</th><th>Suitability</th></tr></thead><tbody>' +
+        sk.map(function(k) { var c = s.scans[k]; return '<tr><td style="text-align:left"><b>' + esc(c.name) + '</b></td><td>' + esc(c.t) + '</td><td style="text-align:left;font-size:11px">' + esc(c.verdict) + '</td><td>' + (c.dir != null ? (c.dir >= 0 ? '+' : '') + c.dir : '—') + '</td><td>' + (c.agree != null ? c.agree + '%' : '—') + '</td><td>' + (c.suit != null ? c.suit : '—') + '</td></tr>'; }).join('') + '</tbody></table></div>';
+      var cv = s.curve || [];
+      if (cv.length > 1) {
+        var W = 340, H = 80, xs = cv.map(function(q) { return q[0]; }), ys = cv.map(function(q) { return q[1]; }), x0 = Math.min.apply(null, xs), x1 = Math.max.apply(null, xs), y0 = Math.min.apply(null, ys.concat([s.capital])), y1 = Math.max.apply(null, ys.concat([s.capital]));
+        var px = function(x) { return 4 + (x - x0) / (x1 - x0 || 1) * (W - 8); }, py = function(y) { return 4 + (y1 - y) / (y1 - y0 || 1) * (H - 8); };
+        h += '<div class="mv-lbl" style="margin:10px 0 3px">EQUITY CURVE</div><svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;max-width:520px;height:auto;background:#faf8f3;border:1px solid #e6e1d6;border-radius:8px"><line x1="4" x2="' + (W - 4) + '" y1="' + py(s.capital) + '" y2="' + py(s.capital) + '" stroke="#a39e8e" stroke-dasharray="3 3"/><polyline fill="none" stroke="' + col + '" stroke-width="2" points="' + cv.map(function(q) { return px(q[0]).toFixed(1) + ',' + py(q[1]).toFixed(1); }).join(' ') + '"/></svg>';
+      }
+      if (s.trades.length) h += '<div class="mv-lbl" style="margin:10px 0 3px">CLOSED TRADES</div><div class="mv-tf-table-wrap"><table class="mv-tf-table"><thead><tr><th>Opened</th><th>Closed</th><th>Market</th><th>Side</th><th>Units</th><th>Entry</th><th>Exit</th><th>P&amp;L</th><th>R</th><th>Exit reason</th></tr></thead><tbody>' +
+        s.trades.slice().reverse().slice(0, 30).map(function(t) { return '<tr><td>' + esc(t.open) + '</td><td>' + esc(t.close) + '</td><td style="text-align:left">' + esc(t.name) + '</td><td>' + t.side + '</td><td>' + t.units + '</td><td>' + n2(t.entry, 4) + '</td><td>' + n2(t.exit, 4) + '</td><td class="' + (t.pnl >= 0 ? 'mv-bias-bull' : 'mv-bias-bear') + '"><b>' + usd(t.pnl) + '</b></td><td>' + t.r + '</td><td style="text-align:left;font-size:11px">' + esc(t.reason) + '</td></tr>'; }).join('') + '</tbody></table></div>';
+      h += '<div class="mv-lbl" style="margin:10px 0 3px">ACTIVITY</div><div style="font-size:11.5px;line-height:1.5;max-height:240px;overflow:auto;background:#faf8f3;border:1px solid #e6e1d6;border-radius:8px;padding:6px 8px">' +
+        s.log.slice().reverse().slice(0, 50).map(function(l) { return '<div><span style="color:#8a8474">' + esc(l.t) + '</span> ' + esc(l.m) + '</div>'; }).join('') + '</div>';
+      h += '<div style="font-size:11px;color:#8a8474;margin-top:8px">Rules: scans all markets every ' + Math.round(s.cfg.scan / 60) + ' min; enters only when a signal is confirmed by two scans in a row; risks ' + s.cfg.riskPct + '% of equity per trade (position value capped at ' + s.cfg.maxNotional + '× equity, ' + s.cfg.maxTotal + '× in total); max ' + s.cfg.maxPos + ' open positions, one per correlated group; sells half at TP1, then trails; time stop after ' + s.cfg.holdHrs + ' h without progress; stops for the day after a ' + s.cfg.dayLossPct + '% loss. Fees and slippage are charged (crypto 0.08%, gold/oil 0.04% per side); crypto funding costs are not modelled. Simulation only — it will have losing trades and losing days, and past paper results do not guarantee profit with real money.</div>';
+      body.innerHTML = h;
+    }
+    function cxFetch() { fetch('/api/dashboard/cxtrade/status').then(function(r) { return r.json(); }).then(cxRender).catch(function() {}); }
+    function cxOpen() {
+      var out = document.getElementById('mvCxOut');
+      var cap0 = ''; try { cap0 = localStorage.getItem('mvCxCap') || ''; } catch (e) {}
+      out.innerHTML = '<div class="mv-lbl" style="margin:10px 0 6px">PAPER TRADING ROBOT — CRYPTO / GOLD / US OIL <span style="color:#8a8474;font-weight:400">(simulated USD, all analysis models)</span></div>' +
+        '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><input id="mvCxCap" type="number" min="100" step="100" placeholder="Capital (USD)" value="' + esc(cap0) + '" style="width:140px;padding:6px 8px;border:1px solid #e6e1d6;border-radius:8px;font-size:13px">' +
+        '<button class="mv-analyse-btn" id="mvCxStart" type="button">Start trading</button><button class="mv-analyse-btn" id="mvCxStop" type="button" disabled>Stop &amp; square off</button><span id="mvCxMsg" style="font-size:12px;color:#c0392b"></span></div><div id="mvCxBody" style="margin-top:8px"></div>';
+      document.getElementById('mvCxStart').addEventListener('click', function() {
+        var cap = parseFloat(document.getElementById('mvCxCap').value), msg = document.getElementById('mvCxMsg');
+        if (!(cap >= 100)) { msg.textContent = 'Enter capital of at least $100.'; return; }
+        try { localStorage.setItem('mvCxCap', String(cap)); } catch (e) {}
+        msg.textContent = '';
+        fetch('/api/dashboard/cxtrade/start', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ capital: cap }) })
+          .then(function(r) { return r.json(); }).then(function(d) { if (!d.success) msg.textContent = d.error || 'Failed'; cxFetch(); }).catch(function() { msg.textContent = 'Network error.'; });
+      });
+      document.getElementById('mvCxStop').addEventListener('click', function() {
+        fetch('/api/dashboard/cxtrade/stop', { method: 'POST' }).then(function(r) { return r.json(); }).then(function() { cxFetch(); });
+      });
+      cxFetch();
+      if (cxTimer) clearInterval(cxTimer);
+      cxTimer = setInterval(function() { if (!document.getElementById('mvCxBody')) { clearInterval(cxTimer); cxTimer = null; return; } cxFetch(); }, 8000);
+    }
+    (function() { var b = document.getElementById('mvCxBtn'); if (b) b.addEventListener('click', cxOpen); })();
     function runExtra(kind, btn) {
       var out = document.getElementById({ quant: 'mvQuantOut', pred: 'mvPredOut', overall: 'mvOverallOut', algo: 'mvAlgoOut', sent: 'mvSentOut', flow: 'mvFlowOut', plan: 'mvPlanOut', bt: 'mvBtOut', sr: 'mvSrOut', rs: 'mvRsOut', mc: 'mvMcOut', vf: 'mvVfOut', se: 'mvSeOut', pa: 'mvPaOut', gp: 'mvGpOut', gs: 'mvGsOut', oc: 'mvOcOut', ev: 'mvEvOut', iv: 'mvIvOut', of: 'mvOfOut', mf: 'mvMfOut', gx: 'mvGxOut', ob: 'mvObOut', mp: 'mvMpOut', ar: 'mvArOut', sc: 'mvScOut', hf: 'mvHfOut', ps: 'mvPsOut' }[kind]);
       if (!curTv) { out.innerHTML = '<div class="mv-unavail">Run Analyse first.</div>'; return; }

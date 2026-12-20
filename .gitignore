@@ -35,3 +35,5 @@ oi_history.json.tmp
 # Paper-trading account state
 paper_trades.json
 paper_trades.json.tmp
+paper_trades_cx.json
+paper_trades_cx.json.tmp
