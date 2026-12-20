@@ -11576,6 +11576,337 @@ def dashboard_optbuy():
     r.update({'success': True, 'tvSymbol': tv})
     return jsonify(r)
 
+# --- Symbol tab: Paper-trading robot. Scans with the Options-buying analysis, enters, manages and exits on its own (simulated money). ---
+_PT = {}                                  # user id -> account state (JSON-serialisable)
+_PT_LOCK = _threading.RLock()
+_PT_THREADS = {}
+_PT_LOADED = [False]
+_PT_COST = {'brokerage': 20.0, 'stt': 0.001, 'exch': 0.00035, 'slip': 0.005}   # per order Rs / STT on sell / exchange+SEBI+GST approx / adverse slippage
+_PT_CFG = {'riskPct': 2.0, 'hardRiskPct': 5.0, 'dayLossPct': 3.0, 'maxTrades': 4, 'firstEntry': 565, 'lastEntry': 885, 'squareOff': 915, 'scan': 150, 'cashUse': 0.6}
+
+def _pt_path():
+    return os.path.join(os.path.dirname(_tg_cfg_path()), 'paper_trades.json')
+
+def _pt_now():
+    return _tg_now_ist()
+
+def _pt_save():
+    try:
+        import json as _j
+        tmp = _pt_path() + '.tmp'
+        with _PT_LOCK:
+            blob = _j.dumps({str(k): v for k, v in _PT.items()})
+        with open(tmp, 'w', encoding='utf-8') as fh:
+            fh.write(blob)
+        os.replace(tmp, _pt_path())
+    except Exception:
+        pass
+
+def _pt_log(st, msg):
+    st['log'].append({'t': _pt_now().strftime('%d-%b %H:%M:%S'), 'm': msg})
+    del st['log'][:-120]
+
+def _pt_charges(turnover, side):
+    return _PT_COST['brokerage'] + _PT_COST['exch'] * turnover + (_PT_COST['stt'] * turnover if side == 'SELL' else 0.0)
+
+def _pt_equity(st):
+    pos = st.get('pos')
+    return st['cash'] + (pos['mark'] * pos['qty'] if pos else 0.0)
+
+def _pt_mark(st):
+    """(premium, spot, source) for the open position."""
+    pos = st['pos']; tv = st['tv']; k = 'ce' if pos['type'] == 'CE' else 'pe'
+    if pos.get('which') is not None:
+        try:
+            ch = _oc_load(tv, pos['which'])
+        except Exception:
+            ch = None
+        if ch and not ch.get('error') and ch.get('expiry') == pos['expiry']:
+            row = next((r for r in ch['rows'] if abs(r['strike'] - pos['strike']) < 1e-6), None)
+            if row and row[k + 'LTP'] > 0:
+                return float(row[k + 'LTP']), float(ch['spot']), 'live chain'
+    cs = _dash_candles(tv, '5m')
+    if not cs:
+        return None
+    spot = cs[-1]['close']
+    px = _bs_price(spot, pos['strike'], pos['iv'] / 100.0, max(_oc_dte(pos['expiry']), 0.02) / 365.0, pos['type']) * pos['ratio']
+    return max(px, 0.05), float(spot), 'model price'
+
+def _pt_sell(st, lots, prem, reason):
+    """Sell `lots` lots of the open position at premium `prem` (adverse slippage applied). Records the trade when fully closed."""
+    pos = st['pos']
+    qty = lots * pos['lot']
+    fill = max(prem * (1 - _PT_COST['slip']), 0.05)
+    proceeds = fill * qty
+    chg = _pt_charges(proceeds, 'SELL')
+    st['cash'] += proceeds - chg
+    share = qty / float(pos['qty0'])
+    pnl = (fill - pos['fill']) * qty - chg - pos['entryChg'] * share
+    pos['legs'].append({'lots': lots, 'price': round(fill, 2), 'reason': reason, 'pnl': round(pnl, 2)})
+    pos['qty'] -= qty
+    pos['lots'] -= lots
+    st['dayPnl'] += pnl
+    _pt_log(st, 'SELL %d lot(s) %s at %.2f - %s (P&L %+.0f)' % (lots, pos['label'], fill, reason, pnl))
+    if pos['qty'] <= 0:
+        tot = sum(x['pnl'] for x in pos['legs'])
+        wq = sum(x['lots'] * x['price'] for x in pos['legs']) / float(sum(x['lots'] for x in pos['legs']))
+        risk0 = max((pos['fill'] - pos['sl']) * pos['qty0'], 1e-9)
+        tr = {'open': pos['openT'], 'close': _pt_now().strftime('%d-%b %H:%M'), 'label': pos['label'], 'type': pos['type'], 'lots0': pos['qty0'] // pos['lot'], 'entry': pos['fill'], 'exit': round(wq, 2),
+              'pnl': round(tot, 2), 'r': round(tot / risk0, 2), 'reason': ' / '.join(x['reason'] for x in pos['legs']), 'grade': pos['grade'], 'src': pos['src']}
+        st['trades'].append(tr)
+        st['pos'] = None
+        if tot < 0:
+            st['cooldown'] = _zd_time.time() + 20 * 60
+        st['pending'] = None
+
+def _pt_manage(st, prem, spot, src):
+    pos = st['pos']
+    pos['mark'] = prem; pos['markSpot'] = spot; pos['markSrc'] = src
+    pos['hw'] = max(pos['hw'], prem)
+    now = _pt_now(); mins = now.hour * 60 + now.minute
+    sg = 1 if pos['type'] == 'CE' else -1
+    if mins >= _PT_CFG['squareOff'] or now.weekday() >= 5:
+        return _pt_sell(st, pos['lots'], prem, 'end-of-day square-off')
+    if (spot - pos['uSl']) * sg <= 0:
+        return _pt_sell(st, pos['lots'], prem, 'underlying hit its stop %.2f' % pos['uSl'])
+    if prem <= pos['stop']:
+        return _pt_sell(st, pos['lots'], prem, 'premium stop %.2f' % pos['stop'])
+    if prem >= pos['tp2']:
+        return _pt_sell(st, pos['lots'], prem, 'target 2 (%.2f)' % pos['tp2'])
+    if not pos['tp1Hit'] and prem >= pos['tp1']:
+        pos['tp1Hit'] = True
+        if pos['lots'] >= 2:
+            _pt_sell(st, pos['lots'] // 2, prem, 'target 1 (%.2f) - half sold' % pos['tp1'])
+            pos = st['pos']
+        if pos:
+            pos['stop'] = max(pos['stop'], pos['fill'])
+            _pt_log(st, 'Stop moved to cost %.2f' % pos['stop'])
+        return
+    if pos['tp1Hit']:
+        trail = pos['hw'] - 0.4 * (pos['hw'] - pos['fill'])
+        if trail > pos['stop']:
+            pos['stop'] = trail
+    if _zd_time.time() - pos['openTs'] > pos['holdSec'] and prem < pos['fill'] * 1.05 and not pos['tp1Hit']:
+        return _pt_sell(st, pos['lots'], prem, 'time stop - no progress')
+
+def _pt_try_enter(st):
+    now = _pt_now(); mins = now.hour * 60 + now.minute
+    if st['halted'] or st['tradesToday'] >= _PT_CFG['maxTrades'] or _zd_time.time() < st.get('cooldown', 0):
+        return
+    if not (_PT_CFG['firstEntry'] <= mins <= _PT_CFG['lastEntry']):
+        return
+    if _zd_time.time() - st.get('lastScan', 0) < _PT_CFG['scan']:
+        return
+    st['lastScan'] = _zd_time.time()
+    try:
+        r = _dash_optbuy(st['tv'])
+    except Exception as e:
+        _pt_log(st, 'scan failed: ' + str(e)[:100]); return
+    if not r or r.get('error'):
+        _pt_log(st, 'scan: ' + str((r or {}).get('error', 'no result'))[:120]); return
+    c = r.get('contract')
+    st['last'] = {'t': now.strftime('%H:%M:%S'), 'grade': r['grade'], 'side': r['side'], 'dir': r['dirScore'], 'agree': r['agreement'], 'suit': r['suitability'], 'verdict': r['verdict'],
+                  'contract': ('%s %.0f %s' % (r['base'], c['strike'], c['type'])) if c else None, 'live': r['live']}
+    ok = r['active'] and c and r['suitability'] >= 50 and c['rr1'] >= 1.0 and r['plans']
+    if not ok:
+        st['pending'] = None
+        _pt_log(st, 'scan: %s (direction %+.2f, agreement %d%%, suitability %d) - no entry' % (r['grade'], r['dirScore'], r['agreement'], r['suitability']))
+        return
+    pend = st.get('pending')
+    if not pend or pend['side'] != r['side'] or _zd_time.time() - pend['ts'] > 900:
+        st['pending'] = {'side': r['side'], 'ts': _zd_time.time()}
+        _pt_log(st, 'scan: %s %s signal - waiting for the next scan to confirm' % (r['grade'], r['side']))
+        return
+    eq = _pt_equity(st)
+    entry = c['entry']; fill = entry * (1 + _PT_COST['slip']); lot = c['lot'] or 1
+    risk_unit = (fill - c['sl'])
+    if risk_unit <= 0:
+        return
+    per_lot = risk_unit * lot
+    lots = int((eq * _PT_CFG['riskPct'] / 100.0) // per_lot)
+    if lots == 0 and per_lot <= eq * _PT_CFG['hardRiskPct'] / 100.0:
+        lots = 1
+    while lots > 0 and fill * lot * lots * 1.002 + 40 > st['cash'] * _PT_CFG['cashUse']:
+        lots -= 1
+    if lots <= 0:
+        _pt_log(st, 'signal skipped: 1 lot of %s risks %.0f (%.1f%% of equity) or costs %.0f - capital too small for this contract' % (st['tv'], per_lot, per_lot / eq * 100, fill * lot))
+        st['pending'] = None
+        return
+    qty = lots * lot
+    cost = fill * qty; chg = _pt_charges(cost, 'BUY')
+    st['cash'] -= cost + chg
+    which = None
+    for w in (0, 1):
+        try:
+            ch = _oc_load(st['tv'], w)
+            if ch and not ch.get('error') and ch.get('expiry') == c['expiry'] and not ch.get('synthetic'):
+                which = w; break
+        except Exception:
+            pass
+    plan = r['plans'][0]
+    up = [m_['name'].split(' (')[0] for m_ in r['models'] if m_['score'] * (1 if r['side'] == 'CE' else -1) >= 0.1]
+    st['pos'] = {'label': '%s %.0f %s %s' % (r['base'], c['strike'], c['type'], c['expiry'][5:]), 'type': c['type'], 'strike': c['strike'], 'expiry': c['expiry'], 'which': which, 'iv': c['iv'], 'ratio': c.get('ratio', 1.0),
+                 'lot': lot, 'lots': lots, 'qty': qty, 'qty0': qty, 'fill': round(fill, 2), 'entryChg': chg, 'sl': c['sl'], 'stop': c['sl'], 'tp1': c['tp1'], 'tp2': c['tp2'], 'tp1Hit': False, 'uSl': plan['sl'], 'uTp1': plan['tp1'], 'uTp2': plan['tp2'],
+                 'hw': fill, 'mark': fill, 'markSpot': r['spot'], 'markSrc': 'entry', 'openT': now.strftime('%d-%b %H:%M'), 'openTs': _zd_time.time(), 'holdSec': max(2700.0, c['holdDays'] * 6.25 * 3600), 'legs': [],
+                 'grade': r['grade'], 'dir': r['dirScore'], 'agree': r['agreement'], 'suit': r['suitability'], 'why': up[:6], 'src': 'live chain' if which is not None else 'model price'}
+    st['tradesToday'] += 1
+    st['pending'] = None
+    _pt_log(st, 'BUY %d lot(s) %s at %.2f (SL %.2f, TP1 %.2f, TP2 %.2f) - %s, direction %+.2f, %d%% agreement, suitability %d. Supported by: %s' % (
+        lots, st['pos']['label'], fill, c['sl'], c['tp1'], c['tp2'], r['grade'], r['dirScore'], r['agreement'], r['suitability'], ', '.join(up[:4]) or 'n/a'))
+
+def _pt_step(st):
+    now = _pt_now(); mins = now.hour * 60 + now.minute
+    day = now.strftime('%Y-%m-%d')
+    with _PT_LOCK:
+        if st['dayKey'] != day:
+            st['dayKey'] = day; st['dayStart'] = _pt_equity(st); st['dayPnl'] = 0.0; st['tradesToday'] = 0; st['halted'] = False
+    pos = st['pos']
+    market = now.weekday() < 5 and 555 <= mins <= 930
+    if pos:
+        m = _pt_mark(st)
+        if m:
+            with _PT_LOCK:
+                _pt_manage(st, m[0], m[1], m[2])
+        elif not market:
+            with _PT_LOCK:
+                _pt_sell(st, pos['lots'], pos['mark'], 'market closed - closed at last mark')
+    elif market:
+        _pt_try_enter(st)
+    with _PT_LOCK:
+        st['status'] = 'in a trade' if st['pos'] else ('halted for the day (loss limit)' if (st['halted'] and market) else (('scanning' if mins <= _PT_CFG['lastEntry'] else 'no new entries after 14:45 IST') if market else 'market closed - resumes 09:15 IST'))
+        eq = _pt_equity(st)
+        if st['dayStart'] and not st['halted'] and st['dayPnl'] <= -st['dayStart'] * _PT_CFG['dayLossPct'] / 100.0:
+            st['halted'] = True; _pt_log(st, 'Daily loss limit reached (%.0f) - no more entries today' % st['dayPnl'])
+        st['peak'] = max(st['peak'], eq); st['maxDD'] = max(st['maxDD'], st['peak'] - eq)
+        if not st['curve'] or abs(st['curve'][-1][1] - eq) > 0.5 or _zd_time.time() - st['curve'][-1][0] > 300:
+            st['curve'].append([round(_zd_time.time()), round(eq, 2)]); del st['curve'][:-400]
+        st['updated'] = now.strftime('%d-%b %H:%M:%S')
+
+def _pt_loop(uid):
+    while True:
+        st = _PT.get(uid)
+        if not st or not st.get('running'):
+            break
+        try:
+            _pt_step(st)
+        except Exception as e:
+            with _PT_LOCK:
+                _pt_log(st, 'engine error: ' + str(e)[:120])
+        _pt_save()
+        _zd_time.sleep(15 if st.get('pos') else 30)
+    _PT_THREADS.pop(uid, None)
+
+def _pt_ensure(uid):
+    """Load saved accounts once and restart the robot thread for a running account (e.g. after a server restart)."""
+    with _PT_LOCK:
+        if not _PT_LOADED[0]:
+            _PT_LOADED[0] = True
+            try:
+                import json as _j
+                with open(_pt_path(), 'r', encoding='utf-8') as fh:
+                    for k, v in (_j.load(fh) or {}).items():
+                        _PT[int(k) if str(k).isdigit() else k] = v
+            except Exception:
+                pass
+        st = _PT.get(uid)
+        if st and st.get('running') and uid not in _PT_THREADS:
+            t = _threading.Thread(target=_pt_loop, args=(uid,), daemon=True, name='paper-%s' % uid)
+            _PT_THREADS[uid] = t
+            t.start()
+        return st
+
+def _pt_stats(st):
+    tr = st['trades']
+    wins = [t['pnl'] for t in tr if t['pnl'] > 0]; loss = [t['pnl'] for t in tr if t['pnl'] <= 0]
+    gp, gl = sum(wins), -sum(loss)
+    eq = _pt_equity(st)
+    return {'trades': len(tr), 'wins': len(wins), 'winRate': round(len(wins) / len(tr) * 100) if tr else None, 'avgWin': round(gp / len(wins), 0) if wins else None, 'avgLoss': round(-gl / len(loss), 0) if loss else None,
+            'profitFactor': round(gp / gl, 2) if gl > 0 else (None if not gp else 999), 'avgR': round(sum(t['r'] for t in tr) / len(tr), 2) if tr else None, 'equity': round(eq, 2), 'pnl': round(eq - st['capital'], 2),
+            'retPct': round((eq - st['capital']) / st['capital'] * 100, 2), 'maxDD': round(st['maxDD'], 0), 'maxDDPct': round(st['maxDD'] / st['peak'] * 100, 2) if st['peak'] else 0}
+
+def _pt_view(st):
+    import copy
+    v = None
+    for _i in range(4):
+        try:
+            with _PT_LOCK:
+                v = copy.deepcopy(st)
+            break
+        except RuntimeError:
+            _zd_time.sleep(0.05)
+    if v is None:
+        v = dict(st)
+    v['stats'] = _pt_stats(v)
+    v['cfg'] = _PT_CFG
+    if v.get('pos'):
+        p = v['pos']
+        v['pos']['pnlOpen'] = round((p['mark'] * (1 - _PT_COST['slip']) - p['fill']) * p['qty'] + sum(x['pnl'] for x in p['legs']), 0)
+    v['openPnl'] = round(v['stats']['pnl'], 0)
+    return v
+
+@app.route('/api/dashboard/papertrade/status', methods=['GET'])
+@login_required
+def dashboard_pt_status():
+    uid = session.get('user_id')
+    st = _pt_ensure(uid)
+    if not st:
+        return jsonify({'success': True, 'exists': False, 'cfg': _PT_CFG})
+    return jsonify({'success': True, 'exists': True, 'state': _pt_view(st)})
+
+@app.route('/api/dashboard/papertrade/start', methods=['POST'])
+@login_required
+def dashboard_pt_start():
+    import re as _re
+    uid = session.get('user_id')
+    body = request.get_json(silent=True) or {}
+    tv = (body.get('tv') or '').strip().upper()
+    if not _re.fullmatch(_DASH_TV_SYM_RE, tv):
+        return jsonify({'success': False, 'error': 'Run Analyse first'}), 400
+    if not _oc_underlying(tv)[0]:
+        return jsonify({'success': False, 'error': 'Paper trading uses option buying, which needs an NSE/BSE F&O symbol (index or F&O stock).'}), 400
+    try:
+        cap = float(body.get('capital'))
+    except Exception:
+        cap = 0.0
+    if not (cap >= 10000 and cap <= 1e9):
+        return jsonify({'success': False, 'error': 'Enter capital between 10,000 and 1,000,000,000.'}), 400
+    old = _pt_ensure(uid)
+    if old and old.get('running'):
+        return jsonify({'success': False, 'error': 'The robot is already running - stop it first.'}), 409
+    with _PT_LOCK:
+        st = {'tv': tv, 'capital': cap, 'cash': cap, 'running': True, 'status': 'starting', 'pos': None, 'trades': [], 'log': [], 'curve': [[round(_zd_time.time()), cap]], 'peak': cap, 'maxDD': 0.0,
+              'dayKey': '', 'dayStart': cap, 'dayPnl': 0.0, 'tradesToday': 0, 'halted': False, 'pending': None, 'last': None, 'lastScan': 0, 'cooldown': 0, 'started': _pt_now().strftime('%d-%b %H:%M'), 'updated': ''}
+        _pt_log(st, 'Robot started on %s with capital %.0f (simulated). Risk %.1f%% per trade, daily loss limit %.0f%%, max %d trades/day, square-off 15:15 IST.' % (tv, cap, _PT_CFG['riskPct'], _PT_CFG['dayLossPct'], _PT_CFG['maxTrades']))
+        _PT[uid] = st
+    _pt_save()
+    _pt_ensure(uid)
+    return jsonify({'success': True, 'state': _pt_view(st)})
+
+@app.route('/api/dashboard/papertrade/stop', methods=['POST'])
+@login_required
+def dashboard_pt_stop():
+    uid = session.get('user_id')
+    st = _pt_ensure(uid)
+    if not st:
+        return jsonify({'success': False, 'error': 'No paper-trading account.'}), 404
+    st['running'] = False
+    if st.get('pos'):
+        m = None
+        try:
+            m = _pt_mark(st)
+        except Exception:
+            m = None
+        with _PT_LOCK:
+            if st.get('pos'):
+                if m:
+                    st['pos']['mark'] = m[0]
+                _pt_sell(st, st['pos']['lots'], st['pos']['mark'], 'robot stopped by user')
+    with _PT_LOCK:
+        st['status'] = 'stopped'
+        _pt_log(st, 'Robot stopped.')
+    _pt_save()
+    return jsonify({'success': True, 'state': _pt_view(st)})
+
 # --- Stocks Investing tab: pick a category (Momentum / Positional F&O /
 # Intraday F&O), rank the universe with the existing _tg_scan logic (same
 # ranking the Telegram alerts + Stocks Bot panel already use), and run the
@@ -29324,6 +29655,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <button class="mv-analyse-btn" id="mvMfBtn" type="button">Market profile &amp; volume flow</button>
             <span style="display:inline-flex;gap:4px;align-items:center"><button class="mv-analyse-btn" id="mvGxBtn" type="button">GEX (gamma exposure)</button></span>
             <button class="mv-analyse-btn" id="mvObBtn" type="button">Options buying</button>
+            <button class="mv-analyse-btn" id="mvPtBtn" type="button">Paper trade</button>
             <button class="mv-analyse-btn" id="mvScBtn" type="button">Scalping</button>
             <button class="mv-analyse-btn" id="mvHfBtn" type="button">High frequency analysis</button>
             <span style="display:inline-flex;gap:4px;align-items:center;flex-wrap:wrap"><button class="mv-analyse-btn" id="mvPsBtn" type="button">Position size</button>
@@ -29359,6 +29691,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <div id="mvMfOut" style="margin-top:12px"></div>
           <div id="mvGxOut" style="margin-top:12px"></div>
           <div id="mvObOut" style="margin-top:12px"></div>
+          <div id="mvPtOut" style="margin-top:12px"></div>
           <div id="mvScOut" style="margin-top:12px"></div>
           <div id="mvHfOut" style="margin-top:12px"></div>
           <div id="mvPsOut" style="margin-top:12px"></div>
@@ -29606,7 +29939,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       body.innerHTML = '<div class="mv-unavail">Analysing…</div>';
       if (free) {
         curTv = null; curPlan = null;
-        ['mvSymbolActions', 'mvQuantOut', 'mvPredOut', 'mvOverallOut', 'mvAlgoOut', 'mvSentOut', 'mvFlowOut', 'mvPlanOut', 'mvBtOut', 'mvSrOut', 'mvRsOut', 'mvMcOut', 'mvVfOut', 'mvSeOut', 'mvPaOut', 'mvGpOut', 'mvGsOut', 'mvOcOut', 'mvEvOut', 'mvIvOut', 'mvOfOut', 'mvMfOut', 'mvGxOut', 'mvObOut', 'mvMpOut', 'mvArOut', 'mvScOut', 'mvHfOut', 'mvPsOut', 'mvPdfMsg'].forEach(function(id) { var e = document.getElementById(id); if (e) { e.style.display = id === 'mvSymbolActions' ? 'none' : ''; if (id !== 'mvSymbolActions') e.innerHTML = ''; } });
+        ['mvSymbolActions', 'mvQuantOut', 'mvPredOut', 'mvOverallOut', 'mvAlgoOut', 'mvSentOut', 'mvFlowOut', 'mvPlanOut', 'mvBtOut', 'mvSrOut', 'mvRsOut', 'mvMcOut', 'mvVfOut', 'mvSeOut', 'mvPaOut', 'mvGpOut', 'mvGsOut', 'mvOcOut', 'mvEvOut', 'mvIvOut', 'mvOfOut', 'mvMfOut', 'mvGxOut', 'mvObOut', 'mvPtOut', 'mvMpOut', 'mvArOut', 'mvScOut', 'mvHfOut', 'mvPsOut', 'mvPdfMsg'].forEach(function(id) { var e = document.getElementById(id); if (e) { e.style.display = id === 'mvSymbolActions' ? 'none' : ''; if (id !== 'mvSymbolActions') e.innerHTML = ''; } });
       }
       resultCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       if (btn) btn.disabled = true;
@@ -30372,6 +30705,66 @@ HTML_PAGE = r"""<!DOCTYPE html>
       h += optCards({ structures: d.structures });
       return h + '<div style="margin-top:10px">' + commentsHtml(d.comments) + '</div>';
     }
+    var ptTimer = null;
+    function inr(v) { return (v < 0 ? '−' : (v > 0 ? '+' : '')) + '₹' + Math.abs(Math.round(v)).toLocaleString('en-IN'); }
+    function ptRender(d) {
+      var body = document.getElementById('mvPtBody'), startB = document.getElementById('mvPtStart'), stopB = document.getElementById('mvPtStop'), cap = document.getElementById('mvPtCap');
+      if (!body) return;
+      if (!d || !d.success) { body.innerHTML = '<div class="mv-unavail">' + esc((d && d.error) || 'Failed') + '</div>'; return; }
+      if (!d.exists) { body.innerHTML = '<div style="font-size:12.5px;color:#5b5648">Enter your capital and press Start. The robot scans the symbol with the Options-buying analysis, buys the chosen call or put on its own, manages the stop-loss and targets, and books the result. Money is simulated (nothing is sent to a broker).</div>'; startB.disabled = false; stopB.disabled = true; return; }
+      var s = d.state, st = s.stats, run = s.running;
+      startB.disabled = run; stopB.disabled = !run; cap.disabled = run;
+      var col = st.pnl > 0 ? '#1a7f4b' : (st.pnl < 0 ? '#c0392b' : '#5b5648');
+      var h = '<div style="font-size:15px;font-weight:700;margin:4px 0"><span style="color:' + (run ? '#1a7f4b' : '#8a8474') + '">●</span> ' + esc(run ? s.status : 'stopped') + ' <span style="font-weight:400;font-size:12px;color:#8a8474">· ' + esc(s.tv) + ' · started ' + esc(s.started) + ' · updated ' + esc(s.updated || '—') + '</span></div>' +
+        '<div class="mv-sum-row" style="margin:8px 0;grid-template-columns:repeat(auto-fit,minmax(100px,1fr))">' + sbox('CAPITAL', '₹' + Math.round(s.capital).toLocaleString('en-IN')) + sbox('EQUITY', '₹' + Math.round(st.equity).toLocaleString('en-IN')) +
+        sbox('NET P&amp;L', '<span style="color:' + col + '">' + inr(st.pnl) + ' (' + (st.retPct >= 0 ? '+' : '') + st.retPct + '%)</span>') + sbox('TODAY', inr(s.dayPnl), s.dayPnl >= 0 ? 'buy' : 'short') +
+        sbox('TRADES', st.trades + ' (' + s.tradesToday + ' today)') + sbox('WIN RATE', st.winRate != null ? st.winRate + '%' : '—') + sbox('PROFIT FACTOR', st.profitFactor != null ? st.profitFactor : '—') + sbox('AVG R', st.avgR != null ? st.avgR : '—') +
+        sbox('MAX DRAWDOWN', '₹' + Math.round(st.maxDD).toLocaleString('en-IN') + ' (' + st.maxDDPct + '%)') + '</div>';
+      var p = s.pos;
+      if (p) {
+        h += '<div class="mv-lbl" style="margin:10px 0 2px">OPEN POSITION — ' + esc(p.label) + ' · ' + p.lots + ' lot(s) × ' + p.lot + ' · ' + esc(p.grade) + '</div>' +
+          '<div class="mv-sum-row" style="margin:4px 0;grid-template-columns:repeat(auto-fit,minmax(100px,1fr))">' + sbox('BOUGHT AT', n2(p.fill)) + sbox('NOW (' + esc(p.markSrc) + ')', n2(p.mark)) + sbox('STOP', n2(p.stop) + (p.tp1Hit ? ' <span style="font-size:10px;color:#8a8474">trailing</span>' : ''), 'short') +
+          sbox('TP1', n2(p.tp1), 'buy') + sbox('TP2', n2(p.tp2), 'buy') + sbox('UNDERLYING', n2(p.markSpot) + ' <span style="font-size:10px;color:#8a8474">SL ' + n2(p.uSl) + '</span>') + sbox('OPEN P&amp;L', '<span style="color:' + (p.pnlOpen >= 0 ? '#1a7f4b' : '#c0392b') + '">' + inr(p.pnlOpen) + '</span>') + '</div>' +
+          '<div style="font-size:11.5px;color:#5b5648">Entered ' + esc(p.openT) + ' on direction ' + (p.dir >= 0 ? '+' : '') + p.dir + ', ' + p.agree + '% agreement, suitability ' + p.suit + '. Supported by: ' + esc((p.why || []).join(', ')) + '.</div>';
+      }
+      if (s.last) h += '<div class="mv-lbl" style="margin:10px 0 2px">LAST SCAN (' + esc(s.last.t) + ')</div><div style="font-size:12.5px">' + esc(s.last.verdict) + '</div>';
+      var cv = s.curve || [];
+      if (cv.length > 1) {
+        var W = 340, H = 80, xs = cv.map(function(q) { return q[0]; }), ys = cv.map(function(q) { return q[1]; }), x0 = Math.min.apply(null, xs), x1 = Math.max.apply(null, xs), y0 = Math.min.apply(null, ys.concat([s.capital])), y1 = Math.max.apply(null, ys.concat([s.capital]));
+        var px = function(x) { return 4 + (x - x0) / (x1 - x0 || 1) * (W - 8); }, py = function(y) { return 4 + (y1 - y) / (y1 - y0 || 1) * (H - 8); };
+        h += '<div class="mv-lbl" style="margin:10px 0 3px">EQUITY CURVE</div><svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;max-width:520px;height:auto;background:#faf8f3;border:1px solid #e6e1d6;border-radius:8px"><line x1="4" x2="' + (W - 4) + '" y1="' + py(s.capital) + '" y2="' + py(s.capital) + '" stroke="#a39e8e" stroke-dasharray="3 3"/><polyline fill="none" stroke="' + col + '" stroke-width="2" points="' + cv.map(function(q) { return px(q[0]).toFixed(1) + ',' + py(q[1]).toFixed(1); }).join(' ') + '"/></svg>';
+      }
+      if (s.trades.length) h += '<div class="mv-lbl" style="margin:10px 0 3px">CLOSED TRADES</div><div class="mv-tf-table-wrap"><table class="mv-tf-table"><thead><tr><th>Opened</th><th>Closed</th><th>Contract</th><th>Lots</th><th>Entry</th><th>Exit</th><th>P&amp;L</th><th>R</th><th>Exit reason</th></tr></thead><tbody>' +
+        s.trades.slice().reverse().slice(0, 30).map(function(t) { return '<tr><td>' + esc(t.open) + '</td><td>' + esc(t.close) + '</td><td style="text-align:left">' + esc(t.label) + '</td><td>' + t.lots0 + '</td><td>' + n2(t.entry) + '</td><td>' + n2(t.exit) + '</td><td class="' + (t.pnl >= 0 ? 'mv-bias-bull' : 'mv-bias-bear') + '"><b>' + inr(t.pnl) + '</b></td><td>' + t.r + '</td><td style="text-align:left;font-size:11px">' + esc(t.reason) + '</td></tr>'; }).join('') + '</tbody></table></div>';
+      h += '<div class="mv-lbl" style="margin:10px 0 3px">ACTIVITY</div><div style="font-size:11.5px;line-height:1.5;max-height:240px;overflow:auto;background:#faf8f3;border:1px solid #e6e1d6;border-radius:8px;padding:6px 8px">' +
+        s.log.slice().reverse().slice(0, 40).map(function(l) { return '<div><span style="color:#8a8474">' + esc(l.t) + '</span> ' + esc(l.m) + '</div>'; }).join('') + '</div>';
+      h += '<div style="font-size:11px;color:#8a8474;margin-top:8px">Rules: buys only a BUY / STRONG BUY signal that two scans in a row agree on; risks about ' + s.cfg.riskPct + '% of equity per trade (1 lot allowed up to ' + s.cfg.hardRiskPct + '%); max ' + s.cfg.maxTrades + ' trades a day; stops for the day after a ' + s.cfg.dayLossPct + '% loss; squares off by 15:15 IST; costs (brokerage, STT, charges) and 0.5% slippage are charged. Simulation only — it can and will lose on some days, and past paper results do not guarantee profit with real money.</div>';
+      body.innerHTML = h;
+    }
+    function ptFetch() { fetch('/api/dashboard/papertrade/status').then(function(r) { return r.json(); }).then(ptRender).catch(function() {}); }
+    function ptOpen() {
+      var out = document.getElementById('mvPtOut');
+      if (!curTv) { out.innerHTML = '<div class="mv-unavail">Run Analyse first.</div>'; return; }
+      var cap0 = ''; try { cap0 = localStorage.getItem('mvPtCap') || ''; } catch (e) {}
+      out.innerHTML = '<div class="mv-lbl" style="margin-bottom:6px">PAPER TRADING ROBOT — ' + esc(curTv) + ' <span style="color:#8a8474;font-weight:400">(simulated money, driven by the Options-buying analysis)</span></div>' +
+        '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><input id="mvPtCap" type="number" min="10000" step="1000" placeholder="Capital (₹)" value="' + esc(cap0) + '" style="width:130px;padding:6px 8px;border:1px solid #e6e1d6;border-radius:8px;font-size:13px">' +
+        '<button class="mv-analyse-btn" id="mvPtStart" type="button">Start trading</button><button class="mv-analyse-btn" id="mvPtStop" type="button" disabled>Stop &amp; square off</button><span id="mvPtMsg" style="font-size:12px;color:#c0392b"></span></div><div id="mvPtBody" style="margin-top:8px"></div>';
+      document.getElementById('mvPtStart').addEventListener('click', function() {
+        var cap = parseFloat(document.getElementById('mvPtCap').value), msg = document.getElementById('mvPtMsg');
+        if (!(cap >= 10000)) { msg.textContent = 'Enter capital of at least ₹10,000 (one NIFTY lot needs roughly ₹1 lakh to fit the risk rules).'; return; }
+        try { localStorage.setItem('mvPtCap', String(cap)); } catch (e) {}
+        msg.textContent = '';
+        fetch('/api/dashboard/papertrade/start', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ tv: curTv, capital: cap }) })
+          .then(function(r) { return r.json(); }).then(function(d) { if (!d.success) msg.textContent = d.error || 'Failed'; ptFetch(); }).catch(function() { msg.textContent = 'Network error.'; });
+      });
+      document.getElementById('mvPtStop').addEventListener('click', function() {
+        fetch('/api/dashboard/papertrade/stop', { method: 'POST' }).then(function(r) { return r.json(); }).then(function() { ptFetch(); });
+      });
+      ptFetch();
+      if (ptTimer) clearInterval(ptTimer);
+      ptTimer = setInterval(function() { if (!document.getElementById('mvPtBody')) { clearInterval(ptTimer); ptTimer = null; return; } ptFetch(); }, 8000);
+    }
+    (function() { var b = document.getElementById('mvPtBtn'); if (b) b.addEventListener('click', ptOpen); })();
     function runExtra(kind, btn) {
       var out = document.getElementById({ quant: 'mvQuantOut', pred: 'mvPredOut', overall: 'mvOverallOut', algo: 'mvAlgoOut', sent: 'mvSentOut', flow: 'mvFlowOut', plan: 'mvPlanOut', bt: 'mvBtOut', sr: 'mvSrOut', rs: 'mvRsOut', mc: 'mvMcOut', vf: 'mvVfOut', se: 'mvSeOut', pa: 'mvPaOut', gp: 'mvGpOut', gs: 'mvGsOut', oc: 'mvOcOut', ev: 'mvEvOut', iv: 'mvIvOut', of: 'mvOfOut', mf: 'mvMfOut', gx: 'mvGxOut', ob: 'mvObOut', mp: 'mvMpOut', ar: 'mvArOut', sc: 'mvScOut', hf: 'mvHfOut', ps: 'mvPsOut' }[kind]);
       if (!curTv) { out.innerHTML = '<div class="mv-unavail">Run Analyse first.</div>'; return; }

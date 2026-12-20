@@ -31,3 +31,7 @@ telegram.txt
 # Option-chain snapshots / IV history written by the Symbol tab sampler
 oi_history.json
 oi_history.json.tmp
+
+# Paper-trading account state
+paper_trades.json
+paper_trades.json.tmp
