@@ -6608,6 +6608,9 @@ def _dash_report_pdf(tv):
         try: gxr = f_gx.result()
         except Exception: gxr = None
         if gxr and gxr.get('error'): gxr = None
+    try: obr = _dash_optbuy(tv, 0, {'ov': ov, 'mf': mfr, 'gx': gxr, 'ev': evr, 'oc': ocr})
+    except Exception: obr = None
+    if obr and obr.get('error'): obr = None
     if not any(out.values()):
         return None
     tp = _dash_tradeplan(tv, overall=ov, algo=al, sent=se, flow=fl)
@@ -6974,6 +6977,23 @@ def _dash_report_pdf(tv):
         for s_ in gxr['structures']:
             pdf.para('%s: entry credit %s, SL (buy back) %s, TP1 %s, TP2 %s' % (s_['legs'], _pf(s_['entry']), _pf(s_['sl']), _pf(s_['tp1']), _pf(s_['tp2'])), 8.6, label=s_['name'])
         for c in gxr['comments']:
+            pdf.para(c['text'], 8.4, label=c['title'])
+
+    # 27) Options buying
+    if obr:
+        pdf.heading('27. Options buying - which option to buy')
+        pdf.para(obr['verdict'], 9.2, colr('BULL' if (obr['active'] and obr['side'] == 'CE') else ('BEAR' if obr['active'] else 'NEUT')), bold=True)
+        pdf.kv([('Spot', _pf(obr['spot'])), ('Direction score', '%+.2f' % obr['dirScore']), ('Agreement', '%d%%' % obr['agreement']), ('Buy-suitability', '%d/100' % obr['suitability']), ('ATM IV', '%.1f%%' % obr['atmIV']),
+                ('Realised vol', ('%.1f%%' % obr['rv']) if obr['rv'] else '-'), ('Grade', obr['grade'])], 8.8)
+        pdf.mono('%-48s %6s %5s  %s' % ('Direction model', 'Score', 'Wt', 'Reading'), ['%-48s %+6.2f %5.1f  %s' % (x_['name'][:48], x_['score'], x_['w'], x_['why'][:50]) for x_ in obr['models']], 6.6)
+        pdf.mono('%-40s %6s %5s  %s' % ('Buy-suitability factor', 'Score', 'Wt', 'Reading'), ['%-40s %6.2f %5.1f  %s' % (x_['name'][:40], x_['score'], x_['w'], x_['why'][:56]) for x_ in obr['suit']], 6.6)
+        if obr['candidates']:
+            pdf.mono('%-7s %-5s %-6s %-9s %7s %7s %7s %7s %7s %7s %6s' % ('Strike', 'Type', 'Expiry', 'Moneyness', 'Delta', 'Entry', 'SL', 'TP1', 'TP2', 'Theta%', 'Score'),
+                     ['%-7.0f %-5s %-6s %-9s %+7.2f %7.2f %7.2f %7.2f %7.2f %7.1f %6.1f' % (c_['strike'], c_['type'], c_['expiry'][5:], c_['moneyness'], c_['delta'], c_['entry'], c_['sl'], c_['tp1'], c_['tp2'], c_['thetaHoldPct'], c_['score']) for c_ in obr['candidates']], 7)
+        plan_rows(obr['plans'])
+        for s_ in obr['structures']:
+            pdf.para('%s: entry debit %s, SL %s, TP1 %s, TP2 %s' % (s_['legs'], _pf(s_['entry']), _pf(s_['sl']), _pf(s_['tp1']), _pf(s_['tp2'])), 8.6, label=s_['name'])
+        for c in obr['comments']:
             pdf.para(c['text'], 8.4, label=c['title'])
 
     pdf.space(8)
@@ -11148,6 +11168,409 @@ def dashboard_gex():
         r = _dash_gex(tv, which)
     except Exception as e:
         return jsonify({'success': False, 'error': 'GEX analysis failed: ' + str(e)[:200]}), 500
+    if r.get('error'):
+        return jsonify({'success': False, 'error': r['error']}), 502
+    r.update({'success': True, 'tvSymbol': tv})
+    return jsonify(r)
+
+# --- Symbol tab: Options buying - weighs many models, picks CE / PE and the exact contract, with premium Entry / SL / TP. ---
+_OB_STEPS = {'NIFTY': 50.0, 'BANKNIFTY': 100.0, 'FINNIFTY': 50.0, 'MIDCPNIFTY': 25.0, 'SENSEX': 100.0}
+_OB_VIX_BASES = ('NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'SENSEX')
+
+def _ob_clamp(v, lo=-1.0, hi=1.0):
+    return max(lo, min(hi, v))
+
+def _ob_rsi(cl, n=14):
+    if not cl or len(cl) < n + 2:
+        return None
+    g = l = 0.0
+    for i in range(1, n + 1):
+        d = cl[i] - cl[i - 1]; g += max(d, 0.0); l += max(-d, 0.0)
+    g /= n; l /= n
+    for i in range(n + 1, len(cl)):
+        d = cl[i] - cl[i - 1]
+        g = (g * (n - 1) + max(d, 0.0)) / n; l = (l * (n - 1) + max(-d, 0.0)) / n
+    return 100.0 if l == 0 else 100.0 - 100.0 / (1.0 + g / l)
+
+def _ob_rv(d1):
+    if not d1 or len(d1) < 25:
+        return None
+    rets = [math.log(d1[i]['close'] / d1[i - 1]['close']) for i in range(len(d1) - 20, len(d1)) if d1[i - 1]['close'] > 0 and d1[i]['close'] > 0]
+    if len(rets) < 15:
+        return None
+    m = sum(rets) / len(rets)
+    return (sum((x - m) ** 2 for x in rets) / (len(rets) - 1)) ** 0.5 * (252 ** 0.5) * 100
+
+def _ob_er(cd, n=20):
+    """Kaufman efficiency ratio over n bars: 1 = straight line, 0 = pure chop."""
+    if not cd or len(cd) < n + 2:
+        return None
+    cl = [c['close'] for c in cd[-(n + 1):]]
+    path = sum(abs(cl[i] - cl[i - 1]) for i in range(1, len(cl)))
+    return abs(cl[-1] - cl[0]) / path if path > 0 else 0.0
+
+def _ob_atm_iv(rows, spot):
+    near = sorted(rows, key=lambda r: abs(r['strike'] - spot))[:3]
+    ivs = [x for r in near for x in (r.get('ceIV'), r.get('peIV')) if x and x > 0]
+    return sum(ivs) / len(ivs) if ivs else None
+
+def _ob_synth_chain(base, spot, atm_iv):
+    """Theoretical chain used only when no live chain source is reachable: Black-Scholes prices off India VIX / realised vol."""
+    e, _d = _arb_monthly_expiry()
+    expiry = e.strftime('%Y-%m-%d'); dte = _oc_dte(expiry)
+    step = _OB_STEPS.get(base) or max(_vp_nice(spot * 0.01), 0.05)
+    a0 = round(spot / step) * step
+    rows = []
+    for j in range(-_OC_WINDOW, _OC_WINDOW + 1):
+        k = a0 + j * step
+        if k <= 0:
+            continue
+        m = (k - spot) / spot * 100.0
+        iv = max(atm_iv - 0.35 * m + 0.05 * m * m, 5.0)
+        rows.append({'strike': k, 'ceOI': 0, 'peOI': 0, 'ceChg': None, 'peChg': None, 'ceIV': iv, 'peIV': iv,
+                     'ceLTP': round(_bs_price(spot, k, iv / 100.0, dte / 365.0, 'CE'), 2), 'peLTP': round(_bs_price(spot, k, iv / 100.0, dte / 365.0, 'PE'), 2),
+                     'ceVol': 0, 'peVol': 0, 'ceDLTP': None, 'peDLTP': None})
+    lot = _GX_LOTS.get(base)
+    return {'spot': spot, 'expiries': [expiry], 'expiry': expiry, 'rows': rows, 'hasChg': False, 'base': base, 'lot': lot, 'synthetic': True,
+            'source': 'THEORETICAL prices (Black-Scholes at ATM IV %.1f%%, monthly expiry assumed) - no live option chain was reachable' % atm_iv}
+
+def _ob_pick(sg, chains, plan, spot, atr_h, atr_d, atm_iv_ref):
+    """Score every contract of the wanted type across the chains and return them best-first."""
+    ot = 'CE' if sg > 0 else 'PE'; k = 'ce' if sg > 0 else 'pe'
+    eu, slu, t1u, t2u = plan['entry'], plan['sl'], plan['tp1'], plan['tp2']
+    d_sl, d_t1 = abs(eu - slu), abs(t1u - eu)
+    rw_win = d_sl / (d_sl + d_t1) if (d_sl + d_t1) > 0 else 0.5
+    hold = max(0.25, min(3.0, d_t1 / max(0.8 * atr_d, 1e-9))) if atr_d else 1.0
+    out = []
+    for ch in chains:
+        rows = sorted(ch['rows'], key=lambda r: r['strike'])
+        if len(rows) < 5:
+            continue
+        ai = min(range(len(rows)), key=lambda j: abs(rows[j]['strike'] - spot))
+        win = rows[max(0, ai - _OC_WINDOW):ai + _OC_WINDOW + 1]
+        step = min(win[j + 1]['strike'] - win[j]['strike'] for j in range(len(win) - 1))
+        atm_k = win[min(range(len(win)), key=lambda j: abs(win[j]['strike'] - spot))]['strike']
+        dte = _oc_dte(ch['expiry'])
+        if dte < 0.2:
+            continue
+        lot = ch.get('lot'); synth = bool(ch.get('synthetic'))
+        for r in win:
+            ltp, iv = r[k + 'LTP'], r[k + 'IV']
+            if not ltp or ltp <= 0 or not iv or iv <= 0:
+                continue
+            K = r['strike']
+            dl = _bs_delta(spot, K, iv, dte, ot)
+            if not (0.2 <= abs(dl) <= 0.85):
+                continue
+            vol, oi = r[k + 'Vol'], r[k + 'OI']
+            if not synth and not vol and not oi:
+                continue
+            px = lambda u, td: _bs_price(u, K, iv / 100.0, max(dte - td, 0.02) / 365.0, ot)
+            base0 = px(spot, 0.0)
+            ratio = _ob_clamp(ltp / base0, 0.5, 2.0) if base0 > 0 else 1.0
+            h = min(hold, 0.6 * dte)
+            e = ltp if abs(eu - spot) <= 0.15 * max(atr_h, 1e-9) else ratio * px(eu, 0.0)
+            p_sl, p1, p2 = ratio * px(slu, 0.5 * h), ratio * px(t1u, h), ratio * px(t2u, min(1.4 * h, 0.85 * dte))
+            sl_p = max(p_sl, 0.55 * e); capped = p_sl < 0.55 * e
+            risk, g1, g2 = e - sl_p, p1 - e, p2 - e
+            if risk <= 0 or g1 <= 0:
+                continue
+            theta_h = ratio * (base0 - px(spot, h))
+            be = K + e if sg > 0 else K - e
+            sig_exp = spot * iv / 100.0 * (dte / 365.0) ** 0.5
+            be_ratio = max((be - spot) * sg, 0.0) / sig_exp if sig_exp else 9.0
+            f_d = _ob_clamp(1 - abs(abs(dl) - (0.60 if dte < 2 else 0.50)) / 0.30, 0, 1)
+            f_rr = _ob_clamp(g1 / risk / 2.0, 0, 1)
+            f_th = _ob_clamp(1 - (theta_h / e - 0.05) / 0.20, 0, 1)
+            f_be = _ob_clamp(1 - (be_ratio - 0.4) / 0.8, 0, 1)
+            f_lq = 0.5 if synth else _ob_clamp(math.log10(1 + vol) / 5.0, 0, 1) * 0.6 + _ob_clamp(math.log10(1 + oi) / 6.0, 0, 1) * 0.4
+            f_iv = _ob_clamp(1 - max(0.0, iv / atm_iv_ref - 1.0) * 2.5, 0.2, 1) if atm_iv_ref else 0.7
+            score = 100.0 * (0.22 * f_d + 0.22 * f_rr + 0.18 * f_th + 0.18 * f_be + 0.10 * f_lq + 0.10 * f_iv)
+            n_st = int(round((K - atm_k) / step * sg)) if step else 0
+            mny = 'ATM' if n_st == 0 else (('OTM %d' % n_st) if n_st > 0 else ('ITM %d' % -n_st))
+            out.append({'type': ot, 'strike': K, 'expiry': ch['expiry'], 'dte': round(dte, 1), 'iv': round(iv, 1), 'delta': round(dl, 2), 'moneyness': mny,
+                        'entry': round(e, 2), 'sl': round(sl_p, 2), 'tp1': round(p1, 2), 'tp2': round(p2, 2), 'slCapped': capped, 'rr1': round(g1 / risk, 2), 'rr2': round(g2 / risk, 2),
+                        'riskPct': round(risk / e * 100), 'holdDays': round(h, 2), 'thetaHoldPct': round(theta_h / e * 100, 1), 'thetaDay': round(ratio * (base0 - px(spot, 1.0)), 2),
+                        'be': round(be, 2), 'beMovePct': round((be - spot) * sg / spot * 100, 2), 'beRatio': round(be_ratio, 2), 'reqWin': round(risk / (risk + g1) * 100), 'rwWin': round(rw_win * 100),
+                        'vol': int(vol or 0), 'oi': int(oi or 0), 'lot': lot, 'costPerLot': round(e * lot, 0) if lot else None, 'maxLossPerLot': round(risk * lot, 0) if lot else None,
+                        'gainPerLot': round(g1 * lot, 0) if lot else None, 'score': round(score, 1), 'synthetic': synth, 'step': step, 'ratio': round(ratio, 3),
+                        'fac': {'delta': round(f_d, 2), 'rr': round(f_rr, 2), 'theta': round(f_th, 2), 'breakeven': round(f_be, 2), 'liquidity': round(f_lq, 2), 'iv': round(f_iv, 2)}})
+    out.sort(key=lambda c: -c['score'])
+    return out
+
+def _dash_optbuy(tv, which=0, pre=None):
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+    base, _opt_exch = _oc_underlying(tv)
+    if not base:
+        return {'error': 'Options buying works for NSE/BSE F&O symbols (indices and F&O stocks), not for %s.' % tv}
+    pre = pre or {}
+    def safe(fn, *a):
+        try:
+            r = fn(*a)
+        except Exception:
+            return None
+        return None if (r is None or (isinstance(r, dict) and r.get('error'))) else r
+    def chain(w):
+        try:
+            return _oc_load(tv, w)
+        except Exception as e:
+            return {'error': str(e)}
+    jobs = {}
+    with _TPE(max_workers=10) as ex:
+        for key, fn, a in (('ov', _dash_overall, (tv,)), ('mf', _dash_mprofile, (tv,)), ('of', _dash_oiflow, (tv,)), ('gx', _dash_gex, (tv, 0)), ('ev', _dash_events, (tv,))):
+            if key not in pre:
+                jobs[key] = ex.submit(safe, fn, *a)
+        jobs['ch0'] = ex.submit(chain, 0); jobs['ch1'] = ex.submit(chain, 1)
+        for tf in ('15m', '1h', '1d'):
+            jobs['c' + tf] = ex.submit(safe, _dash_candles, tv, tf)
+        if base in _OB_VIX_BASES:
+            jobs['vix'] = ex.submit(safe, _dash_candles, 'NSE:INDIAVIX', '1d')
+        R = {k: f.result() for k, f in jobs.items()}
+    for key in ('ov', 'mf', 'of', 'gx', 'ev'):
+        if key in pre:
+            R[key] = pre[key] if (pre[key] and not pre[key].get('error')) else None
+    c15, h1, d1 = R.get('c15m'), R.get('c1h'), R.get('c1d')
+    if not d1 or len(d1) < 30 or not h1 or len(h1) < 30:
+        return {'error': 'Not enough 1h / 1d candles for ' + tv + ' to run the option-buying models.'}
+    ch0 = R['ch0']; live = bool(ch0) and not ch0.get('error')
+    spot = ch0['spot'] if live else h1[-1]['close']
+    if not spot or spot <= 0:
+        spot = h1[-1]['close']
+    rv = _ob_rv(d1)
+    vix_last = None; vix_pct = None
+    if R.get('vix'):
+        vc = [c['close'] for c in R['vix'] if c['close'] > 0]
+        if vc:
+            vix_last = vc[-1]; vix_pct = round(sum(1 for v in vc[-250:] if v <= vc[-1]) / float(len(vc[-250:])) * 100)
+    chains = []
+    if live:
+        chains.append(ch0)
+        ch1 = R.get('ch1')
+        if ch1 and not ch1.get('error') and ch1.get('expiry') != ch0.get('expiry'):
+            chains.append(ch1)
+        atm_iv = _ob_atm_iv(ch0['rows'], spot)
+    else:
+        atm_iv = None
+    if not atm_iv:
+        atm_iv = vix_last if (vix_last and base in _OB_VIX_BASES) else ((rv * 1.1) if rv else None)
+        if not atm_iv:
+            return {'error': 'No option chain and no volatility estimate available for ' + tv + '.'}
+        live = False
+        chains = [_ob_synth_chain(base, spot, atm_iv)]
+    atr_h = (_bt_atr_series(h1)[-1] if len(h1) > 20 else 0.0) or spot * 0.003
+    atr_d = (_bt_atr_series(d1)[-1] if len(d1) > 20 else 0.0) or spot * 0.01
+    r2 = lambda v: round(v, 2)
+    # ================= directional models =================
+    comps = []; missing = []
+    def add(name, score, w, why):
+        comps.append({'name': name, 'score': round(_ob_clamp(score), 2), 'w': w, 'why': why})
+    ov = R.get('ov')
+    if ov:
+        add('Multi-timeframe analysis (5 timeframes + quant + prediction)', ov['score'] / 0.6, 2.0, '%s, conviction %s%% (score %+.2f)' % (ov['bias'], ov['conviction'], ov['score']))
+    else:
+        missing.append('Multi-timeframe analysis')
+    tn = {1: 'up', -1: 'down', 0: 'flat'}
+    t15, t1h, t1d = (_sc_trend(c15) if c15 else 0), _sc_trend(h1), _sc_trend(d1)
+    add('Trend alignment (EMA 9 vs 21)', 0.25 * t15 + 0.40 * t1h + 0.35 * t1d, 1.5, '15m %s, 1h %s, 1d %s' % (tn[t15], tn[t1h], tn[t1d]))
+    cl_d = [c['close'] for c in d1]
+    dr = [math.log(cl_d[i] / cl_d[i - 1]) for i in range(max(1, len(cl_d) - 40), len(cl_d)) if cl_d[i - 1] > 0]
+    sd = (sum((x - sum(dr) / len(dr)) ** 2 for x in dr) / max(1, len(dr) - 1)) ** 0.5 if dr else 0.0
+    r10 = cl_d[-1] / cl_d[-11] - 1 if len(cl_d) > 11 else 0.0
+    z10 = r10 / (sd * 10 ** 0.5) if sd else 0.0
+    rsi = _ob_rsi([c['close'] for c in h1])
+    rs_s = 0.0 if rsi is None else (-0.3 if rsi >= 75 else (0.5 if rsi >= 58 else (0.3 if rsi <= 25 else (-0.5 if rsi <= 42 else 0.0))))
+    add('Momentum (10-day return, 1h RSI)', 0.65 * _ob_clamp(z10 / 2.0) + 0.35 * rs_s, 1.0,
+        '10-day move %+.1f%% (%+.1f sigma)%s%s' % (r10 * 100, z10, (', 1h RSI %.0f' % rsi) if rsi is not None else '', ' - stretched, fade risk' if (rsi is not None and (rsi >= 75 or rsi <= 25)) else ''))
+    pd_ = d1[-2]; pdh, pdl = pd_['high'], pd_['low']
+    if spot > pdh:
+        st_s, st_w = 0.8, 'above the previous-day high %.0f' % pdh
+    elif spot < pdl:
+        st_s, st_w = -0.8, 'below the previous-day low %.0f' % pdl
+    else:
+        st_s = (spot - (pdh + pdl) / 2) / max((pdh - pdl) / 2, 1e-9) * 0.5
+        st_w = 'inside the previous-day range %.0f - %.0f' % (pdl, pdh)
+    add('Day-range structure', st_s, 0.8, 'price is ' + st_w)
+    mf = R.get('mf')
+    if mf:
+        add('Market profile & volume flow', mf['score'] * 1.5, 1.2, '%s (score %+.2f)' % (mf['bias'], mf['score']))
+    else:
+        missing.append('Market profile & volume flow')
+    oc_base = None
+    if live:
+        oc_base = pre.get('oc') if (pre.get('oc') and not pre['oc'].get('error')) else safe(_oc_analyse, tv, ch0, d1, h1)
+    if oc_base:
+        add('Option chain (PCR, OI walls, max pain, skew)', oc_base['score'] * 1.5, 1.5, '%s (score %+.2f), PCR %s, max pain %s' % (oc_base['bias'], oc_base['score'], oc_base['pcr'] if oc_base['pcr'] is not None else 'n/a', oc_base['maxPain'] if oc_base['maxPain'] else 'n/a'))
+    else:
+        missing.append('Option chain (no live chain source reachable)')
+    of = R.get('of')
+    if of and of.get('status') == 'ready':
+        add('OI build-up flow (long build-up / writing / unwinding)', of['score'], 1.0, '%s (flow score %+.2f)' % (of['bias'], of['score']))
+    elif live:
+        missing.append('OI build-up flow (still collecting snapshots)')
+    gx = R.get('gx')
+    if gx and gx.get('flip'):
+        add('Dealer gamma lean (spot vs gamma flip)', -0.5 if spot < gx['flip'] else 0.3, 0.5, 'spot %.0f is %s the flip %.0f (%s)' % (spot, 'below' if spot < gx['flip'] else 'above', gx['flip'], gx['regime'].lower()))
+    wsum = sum(c['w'] for c in comps)
+    S = sum(c['score'] * c['w'] for c in comps) / wsum if wsum else 0.0
+    sig = [c for c in comps if abs(c['score']) >= 0.1]
+    agree = (sum(c['w'] for c in sig if c['score'] * S > 0) / sum(c['w'] for c in sig)) if (sig and S) else 0.0
+    conv = abs(S)
+    lean_sg = 1 if S > 0 else (-1 if S < 0 else (t1h or t1d or 1))
+    # ================= underlying levels (hh20/ll20 triggers) =================
+    hh20 = max(c['high'] for c in h1[-21:-1]); ll20 = min(c['low'] for c in h1[-21:-1])
+    ups = [x for x in (pdh, hh20) if x > spot]; dns = [x for x in (pdl, ll20) if x < spot]
+    trig_up = min(ups) if ups else spot + 0.5 * atr_h
+    trig_dn = max(dns) if dns else spot - 0.5 * atr_h
+    # ================= underlying plan per side =================
+    def u_plan(sg, active):
+        oc_f = safe(_oc_analyse, tv, ch0, d1, h1, 'BULLISH' if sg > 0 else 'BEARISH') if (live and not ch0.get('synthetic')) else None
+        if oc_f and oc_f.get('plans'):
+            p = dict(oc_f['plans'][0]); p['label'] = 'Underlying plan from the OI walls (' + ('LONG' if sg > 0 else 'SHORT') + ')'; p['active'] = bool(active); p['kind'] = 'signal' if active else 'conditional'
+            if abs(p['entry'] - spot) > 0.6 * atr_h and p['entryType'].startswith('MARKET'):
+                p['entryType'] = 'MARKET near %.2f' % spot
+            return p
+        swing = (min(c['low'] for c in h1[-8:]) if sg > 0 else max(c['high'] for c in h1[-8:]))
+        risk = max(1.2 * atr_h, 0.35 * atr_d)
+        sl = swing - sg * 0.2 * atr_h
+        if not (0.6 * atr_h <= (spot - sl) * sg <= 2.0 * atr_h):
+            sl = spot - sg * risk
+        d = (spot - sl) * sg
+        return _vf_mkplan(sg, 'Underlying plan (ATR / swing based, ' + ('LONG' if sg > 0 else 'SHORT') + ')', spot, sl, spot + sg * 1.6 * d, spot + sg * 3.0 * d, active,
+                          'MARKET near %.2f' % spot, 'Stop beyond the last 8-bar 1h swing (bounded 0.6-2.0 x 1h ATR); TP1 = 1.6R, TP2 = 3R. No option-chain walls were available, so ATR and swing structure set the levels.', atr_h)
+    # ================= first pass: pick contract for the lean side =================
+    plan_p = u_plan(lean_sg, False)
+    atm_ref = atm_iv
+    cands = _ob_pick(lean_sg, chains, plan_p, spot, atr_h, atr_d, atm_ref)
+    best = cands[0] if cands else None
+    # ================= buy-suitability =================
+    suit = []
+    def sadd(name, s, w, why):
+        suit.append({'name': name, 'score': round(_ob_clamp(s, 0, 1), 2), 'w': w, 'why': why})
+    if rv:
+        ratio = atm_iv / rv
+        sadd('Option price vs realised volatility', 1.0 if ratio < 0.8 else (0.85 if ratio < 0.95 else (0.65 if ratio < 1.1 else (0.4 if ratio < 1.3 else (0.2 if ratio < 1.6 else 0.08)))), 2.0,
+             'ATM IV %.1f%% vs 20-day realised %.1f%% (ratio %.2f) - %s' % (atm_iv, rv, ratio, 'options are cheap' if ratio < 0.95 else ('fairly priced' if ratio < 1.15 else 'options are expensive: you pay for more movement than the market has been delivering')))
+    if vix_pct is not None:
+        sadd('India VIX level', 1.0 - vix_pct / 100.0 * 0.9, 1.0, 'VIX %.1f sits at the %dth percentile of its past year (%s)' % (vix_last, vix_pct, 'cheap volatility' if vix_pct < 35 else ('mid-range' if vix_pct < 70 else 'high volatility - premiums are fat')))
+    if gx:
+        sadd('Dealer gamma regime', 1.0 if gx['regime'] == 'SHORT GAMMA' else 0.35, 1.5, '%s: %s' % (gx['regime'], 'dealer hedging amplifies moves, which helps option buyers' if gx['regime'] == 'SHORT GAMMA' else 'dealer hedging dampens and pins price, which hurts option buyers'))
+    er = _ob_er(h1)
+    if er is not None:
+        sadd('Trend efficiency (moving vs chopping)', _ob_clamp((er - 0.1) / 0.35, 0, 1), 1.5, '1h efficiency ratio %.2f (%s)' % (er, 'clean trend' if er >= 0.35 else ('mixed' if er >= 0.18 else 'choppy - buyers get whipsawed and decay eats the premium')))
+    evr = R.get('ev')
+    if evr:
+        lvl = evr.get('level', 'LOW')
+        sadd('Event risk', {'CLEAR': 0.85, 'LOW': 0.85, 'ELEVATED': 0.55, 'HIGH': 0.35, 'EXTREME': 0.2}.get(lvl, 0.6), 1.0, '%s event risk - %s' % (lvl, 'scheduled events can inflate IV before and crush it after' if lvl in ('ELEVATED', 'HIGH', 'EXTREME') else 'no major scheduled catalyst'))
+    if best:
+        dte_b = best['dte']
+        sadd('Time to expiry', 0.15 if dte_b < 1 else (0.4 if dte_b < 2 else (0.7 if dte_b < 4 else (0.95 if dte_b <= 15 else (0.8 if dte_b <= 30 else 0.6)))), 1.0, '%.1f days to expiry (%s)' % (dte_b, 'expiry-day lottery: decay is brutal' if dte_b < 1 else ('fast decay' if dte_b < 4 else 'comfortable runway')))
+        sadd('Break-even vs expected move', _ob_clamp(1 - best['beRatio'] / 1.0, 0, 1), 1.5, 'the underlying must move %.2f%% to break even, %.2f x the 1-sigma move to expiry' % (best['beMovePct'], best['beRatio']))
+    sw = sum(x['w'] for x in suit)
+    suit_score = round(100.0 * sum(x['score'] * x['w'] for x in suit) / sw) if sw else 50
+    # ================= verdict =================
+    side_txt = 'CE' if lean_sg > 0 else 'PE'
+    if conv >= 0.25 and agree >= 0.60:
+        if suit_score >= 60 and conv >= 0.40 and agree >= 0.70:
+            grade = 'STRONG BUY'
+        elif suit_score >= 45:
+            grade = 'BUY'
+        else:
+            grade = 'EXPENSIVE - PREFER A SPREAD'
+    elif conv >= 0.15:
+        grade = 'WAIT FOR TRIGGER'
+    else:
+        grade = 'NO TRADE'
+    active = grade in ('STRONG BUY', 'BUY')
+    if best:
+        plan_p = u_plan(lean_sg, active)
+        if active:
+            cands = _ob_pick(lean_sg, chains, plan_p, spot, atr_h, atr_d, atm_ref) or cands
+            best = cands[0]
+    # conditional opposite side
+    alt_side = None
+    if grade in ('WAIT FOR TRIGGER', 'NO TRADE') or not active:
+        plan_o = u_plan(-lean_sg, False)
+        co = _ob_pick(-lean_sg, chains, plan_o, spot, atr_h, atr_d, atm_ref)
+        if co:
+            alt_side = {'plan': plan_o, 'best': co[0], 'trigger': trig_dn if lean_sg > 0 else trig_up}
+    # debit spread alternative on the best contract
+    structures = []
+    if best:
+        chx = next((c for c in chains if c['expiry'] == best['expiry']), chains[0])
+        rows_x = {r['strike']: r for r in chx['rows']}
+        kk = 'ce' if lean_sg > 0 else 'pe'; far = best['strike'] + lean_sg * 2 * best['step']
+        if far in rows_x and rows_x[far][kk + 'LTP'] > 0:
+            debit = best['entry'] - rows_x[far][kk + 'LTP']; width = abs(far - best['strike']); lot_ = best['lot']
+            if 0 < debit < width:
+                mp = width - debit
+                structures.append({'name': 'Bull call spread' if lean_sg > 0 else 'Bear put spread', 'legs': 'BUY %.0f %s @ %.2f, SELL %.0f %s @ %.2f' % (best['strike'], best['type'], best['entry'], far, best['type'], rows_x[far][kk + 'LTP']),
+                                   'entry': r2(debit), 'sl': r2(debit * 0.5), 'tp1': r2(debit + 0.5 * mp), 'tp2': r2(debit + 0.8 * mp), 'maxLoss': r2(debit * lot_) if lot_ else None, 'maxProfit': r2(mp * lot_) if lot_ else None,
+                                   'be': r2(best['strike'] + lean_sg * debit),
+                                   'why': 'Selling the %.0f %s cuts the cost and the IV / decay exposure; profit is capped at %.2f per unit. Preferred over the naked option when options are expensive or the move is expected to be limited.' % (far, best['type'], mp)})
+    # ================= commentary =================
+    C = []
+    nm = lambda c: '%s %.0f %s (expiry %s)' % (base, c['strike'], c['type'], c['expiry'])
+    pos = [c for c in comps if c['score'] >= 0.1]; neg = [c for c in comps if c['score'] <= -0.1]
+    if best:
+        o = best
+        if grade in ('STRONG BUY', 'BUY'):
+            verdict = '%s: buy %s at about %.2f (SL %.2f, TP1 %.2f, TP2 %.2f). Direction score %+.2f with %.0f%% of the model weight in agreement; buy-suitability %d/100.' % (grade, nm(o), o['entry'], o['sl'], o['tp1'], o['tp2'], S, agree * 100, suit_score)
+        elif grade.startswith('EXPENSIVE'):
+            verdict = '%s - the models lean %s (score %+.2f, %.0f%% agreement) but option premiums are not attractive (buy-suitability %d/100). If you still want the view, use the %s instead of paying for the naked %s.' % (grade, 'bullish' if lean_sg > 0 else 'bearish', S, agree * 100, suit_score, structures[0]['name'].lower() if structures else 'debit spread', nm(o))
+        elif grade == 'WAIT FOR TRIGGER':
+            verdict = 'WAIT FOR TRIGGER - a weak %s lean (score %+.2f, %.0f%% agreement). Do not buy yet. Buy %s only if the 1h candle closes %s %.2f; the opposite %s only %s %.2f.' % (
+                'bullish' if lean_sg > 0 else 'bearish', S, agree * 100, nm(o), 'above' if lean_sg > 0 else 'below', trig_up if lean_sg > 0 else trig_dn, (alt_side['best']['type'] if alt_side else 'option'), 'below' if lean_sg > 0 else 'above', trig_dn if lean_sg > 0 else trig_up)
+        else:
+            verdict = 'NO TRADE - the models do not agree (score %+.2f, %.0f%% agreement). Buying options without an edge loses to time decay and the bid-ask spread. Wait for a close beyond %.2f (calls) or %.2f (puts).' % (S, agree * 100, trig_up, trig_dn)
+    else:
+        verdict = 'No suitable %s contract was found in the chain (no liquid strikes with a usable price).' % side_txt
+    C.append({'title': 'Verdict', 'text': verdict})
+    C.append({'title': 'Why this direction', 'text': 'Weighted direction score %+.2f (range -1 to +1; trade threshold 0.25) across %d models; %.0f%% of the weight agrees with the lean. Supporting a %s: %s. Against: %s.%s' % (
+        S, len(comps), agree * 100, 'rise' if lean_sg > 0 else 'fall',
+        '; '.join('%s (%+.1f)' % (c['name'].split(' (')[0], c['score'] * lean_sg) for c in sorted(comps, key=lambda c: -c['score'] * lean_sg * c['w']) if c['score'] * lean_sg >= 0.1) or 'nothing strong',
+        '; '.join('%s (%+.1f)' % (c['name'].split(' (')[0], c['score'] * lean_sg) for c in sorted(comps, key=lambda c: c['score'] * lean_sg * c['w']) if c['score'] * lean_sg <= -0.1) or 'nothing strong',
+        (' Not available right now: ' + '; '.join(missing) + '.') if missing else '')})
+    C.append({'title': 'Is it a good time to BUY options?', 'text': 'Buy-suitability %d/100. %s' % (suit_score, ' '.join('%s: %s.' % (x['name'], x['why']) for x in suit)) +
+              ' A buyer needs three things at once: the right direction, enough speed to beat decay, and options that are not overpriced; direction alone is not enough.'})
+    if best:
+        o = best
+        top3 = cands[:3]
+        C.append({'title': 'Why this strike', 'text': '%s (%s) ranks first of %d contracts scored across %d expiry(ies). Delta %+.2f means it gains about %.0f paise per 1 point the index moves; delta 0.45-0.65 balances cost against responsiveness (deeper OTM options are cheap lotteries that need a big move, deep ITM ones cost more capital for little extra edge). Premium %.2f, implied vol %.1f%% (%s the ATM %.1f%%), break-even %.2f needs a %.2f%% move (%.2f x the 1-sigma move to expiry). Decay over the planned %.1f-day hold costs about %.1f%% of the premium (%.2f per day). %s Runners-up: %s.' % (
+            nm(o), o['moneyness'], len(cands), len(chains), o['delta'], abs(o['delta']) * 100, o['entry'], o['iv'], 'above' if o['iv'] > atm_iv * 1.05 else ('below' if o['iv'] < atm_iv * 0.95 else 'in line with'), atm_iv, o['be'], o['beMovePct'], o['beRatio'], o['holdDays'], o['thetaHoldPct'], o['thetaDay'],
+            ('Liquidity: volume %s, OI %s.' % (format(o['vol'], ','), format(o['oi'], ','))) if not o['synthetic'] else 'Liquidity cannot be judged from theoretical prices.',
+            '; '.join('%.0f %s %s (%s, delta %+.2f, score %.0f)' % (c['strike'], c['type'], c['expiry'][5:], c['moneyness'], c['delta'], c['score']) for c in top3[1:]) or 'none')})
+        pu = plan_p
+        C.append({'title': 'Entry, stop-loss and targets', 'text': 'Underlying: %s %s; stop %.2f, TP1 %.2f, TP2 %.2f. Option premium (Black-Scholes repriced at those underlying levels, IV held, calibrated to the live price): enter at %.2f, stop-loss %.2f (-%d%% of premium%s), TP1 %.2f (%.1fR), TP2 %.2f (%.1fR). Per lot%s: cost %s, max loss about %s, TP1 gain about %s. The trade needs a %d%% hit-rate to break even at TP1, while a random walk gives it about %d%% - so the models above must supply the edge.' % (
+            pu['side'], pu['entryType'], pu['sl'], pu['tp1'], pu['tp2'], o['entry'], o['sl'], o['riskPct'], ' - tighter than the underlying stop: exit on whichever is hit first' if o['slCapped'] else '', o['tp1'], o['rr1'], o['tp2'], o['rr2'],
+            (' (%d units)' % o['lot']) if o['lot'] else '', format(o['costPerLot'], ',.0f') if o['costPerLot'] else 'n/a', format(o['maxLossPerLot'], ',.0f') if o['maxLossPerLot'] else 'n/a', format(o['gainPerLot'], ',.0f') if o['gainPerLot'] else 'n/a', o['reqWin'], o['rwWin'])})
+        C.append({'title': 'How to manage the trade', 'text': '1) Enter only when the underlying is within the planned entry zone; do not chase. 2) At TP1 sell half and move the stop to your entry premium. 3) Trail the rest under each new 15m swing, or exit at TP2. 4) Time stop: if the underlying has not moved toward TP1 within about %.1f day(s), exit - decay is the enemy. 5) Exit immediately if the underlying closes beyond %.2f, whatever the premium shows. 6) Never average down a losing option.%s' % (
+            o['holdDays'], pu['sl'], ' 7) With under 2 days left, take profit quickly: a single bad hour can erase the premium.' if o['dte'] < 2 else '')})
+    if alt_side:
+        a = alt_side['best']
+        C.append({'title': 'Opposite-side trigger', 'text': 'If the lean flips: buy %s only after a 1h close %s %.2f. At that point the models should be re-run. Indicative premium %.2f, SL %.2f, TP1 %.2f, TP2 %.2f (underlying levels: SL %.2f, TP1 %.2f, TP2 %.2f).' % (nm(a), 'above' if a['type'] == 'CE' else 'below', alt_side['trigger'], a['entry'], a['sl'], a['tp1'], a['tp2'], alt_side['plan']['sl'], alt_side['plan']['tp1'], alt_side['plan']['tp2'])})
+    for s_ in structures:
+        C.append({'title': s_['name'] + ' (cheaper alternative)', 'text': '%s. Net debit %.2f; SL %.2f (lose half), TP1 %.2f, TP2 %.2f; break-even %.2f.%s %s' % (s_['legs'], s_['entry'], s_['sl'], s_['tp1'], s_['tp2'], s_['be'], (' Max loss %.0f, max profit %.0f per lot.' % (s_['maxLoss'], s_['maxProfit'])) if s_['maxLoss'] else '', s_['why'])})
+    C.append({'title': 'What would change this view', 'text': 'Re-run after a 1h close beyond %.2f (against the trade) or %.2f (with it), after major news, or when the direction score changes sign. The dealer-gamma lean and OI-flow read refresh through the day; the daily models change slowly.' % (trig_dn if lean_sg > 0 else trig_up, trig_up if lean_sg > 0 else trig_dn)})
+    C.append({'title': 'Risks', 'text': 'Option buying loses money in most small-move days because of time decay and the bid-ask spread; even a correct direction can lose if the move is slow or implied volatility falls. Black-Scholes premium targets ignore skew shifts and spread. %sModel agreement is not a probability of profit. Educational model, not financial advice - verify live quotes before ordering.' % ('These premiums are theoretical (no live chain reachable): the real quotes will differ, so treat the strike and levels as a guide only. ' if not live else '')})
+    C.append({'title': 'Method & data', 'text': 'Direction = weighted vote of %s (weights in the table). Suitability = weighted score of volatility cheapness, gamma regime, trend efficiency, event risk, time to expiry and break-even distance. Contracts are ranked by delta fit (0.22), reward:risk on premium (0.22), decay over the hold (0.18), break-even distance (0.18), liquidity (0.10) and IV level versus ATM (0.10). Chain source: %s.' % (', '.join(c['name'].split(' (')[0].lower() for c in comps), chains[0]['source'])})
+    plans = [plan_p] if best else []
+    table = [{k_: c[k_] for k_ in ('type', 'strike', 'expiry', 'dte', 'moneyness', 'delta', 'iv', 'entry', 'sl', 'tp1', 'tp2', 'rr1', 'thetaHoldPct', 'beMovePct', 'reqWin', 'vol', 'oi', 'score', 'costPerLot')} for c in cands[:8]]
+    return {'grade': grade, 'active': active, 'verdict': verdict, 'side': side_txt, 'dirScore': round(S, 2), 'agreement': round(agree * 100), 'suitability': suit_score, 'spot': r2(spot), 'atmIV': round(atm_iv, 1), 'rv': round(rv, 1) if rv else None,
+            'ivRv': round(atm_iv / rv, 2) if rv else None, 'vix': round(vix_last, 2) if vix_last else None, 'vixPct': vix_pct, 'atrH': r2(atr_h), 'atrD': r2(atr_d), 'trigUp': r2(trig_up), 'trigDn': r2(trig_dn),
+            'models': comps, 'suit': suit, 'missing': missing, 'contract': best, 'candidates': table, 'plans': plans, 'altSide': ({'contract': alt_side['best'], 'trigger': r2(alt_side['trigger']), 'plan': alt_side['plan']} if alt_side else None),
+            'structures': structures, 'source': chains[0]['source'], 'live': live, 'base': base, 'comments': C}
+
+@app.route('/api/dashboard/optbuy', methods=['GET'])
+@login_required
+def dashboard_optbuy():
+    import re as _re
+    tv = (request.args.get('tv') or '').strip().upper()
+    if not _re.fullmatch(_DASH_TV_SYM_RE, tv):
+        return jsonify({'success': False, 'error': 'Run Analyse first'}), 400
+    try:
+        r = _dash_optbuy(tv)
+    except Exception as e:
+        return jsonify({'success': False, 'error': 'Options-buying analysis failed: ' + str(e)[:200]}), 500
     if r.get('error'):
         return jsonify({'success': False, 'error': r['error']}), 502
     r.update({'success': True, 'tvSymbol': tv})
@@ -28900,6 +29323,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <button class="mv-analyse-btn" id="mvOfBtn" type="button">OI build-up flow</button>
             <button class="mv-analyse-btn" id="mvMfBtn" type="button">Market profile &amp; volume flow</button>
             <span style="display:inline-flex;gap:4px;align-items:center"><button class="mv-analyse-btn" id="mvGxBtn" type="button">GEX (gamma exposure)</button></span>
+            <button class="mv-analyse-btn" id="mvObBtn" type="button">Options buying</button>
             <button class="mv-analyse-btn" id="mvScBtn" type="button">Scalping</button>
             <button class="mv-analyse-btn" id="mvHfBtn" type="button">High frequency analysis</button>
             <span style="display:inline-flex;gap:4px;align-items:center;flex-wrap:wrap"><button class="mv-analyse-btn" id="mvPsBtn" type="button">Position size</button>
@@ -28934,6 +29358,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <div id="mvOfOut" style="margin-top:12px"></div>
           <div id="mvMfOut" style="margin-top:12px"></div>
           <div id="mvGxOut" style="margin-top:12px"></div>
+          <div id="mvObOut" style="margin-top:12px"></div>
           <div id="mvScOut" style="margin-top:12px"></div>
           <div id="mvHfOut" style="margin-top:12px"></div>
           <div id="mvPsOut" style="margin-top:12px"></div>
@@ -29181,7 +29606,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       body.innerHTML = '<div class="mv-unavail">Analysing…</div>';
       if (free) {
         curTv = null; curPlan = null;
-        ['mvSymbolActions', 'mvQuantOut', 'mvPredOut', 'mvOverallOut', 'mvAlgoOut', 'mvSentOut', 'mvFlowOut', 'mvPlanOut', 'mvBtOut', 'mvSrOut', 'mvRsOut', 'mvMcOut', 'mvVfOut', 'mvSeOut', 'mvPaOut', 'mvGpOut', 'mvGsOut', 'mvOcOut', 'mvEvOut', 'mvIvOut', 'mvOfOut', 'mvMfOut', 'mvGxOut', 'mvMpOut', 'mvArOut', 'mvScOut', 'mvHfOut', 'mvPsOut', 'mvPdfMsg'].forEach(function(id) { var e = document.getElementById(id); if (e) { e.style.display = id === 'mvSymbolActions' ? 'none' : ''; if (id !== 'mvSymbolActions') e.innerHTML = ''; } });
+        ['mvSymbolActions', 'mvQuantOut', 'mvPredOut', 'mvOverallOut', 'mvAlgoOut', 'mvSentOut', 'mvFlowOut', 'mvPlanOut', 'mvBtOut', 'mvSrOut', 'mvRsOut', 'mvMcOut', 'mvVfOut', 'mvSeOut', 'mvPaOut', 'mvGpOut', 'mvGsOut', 'mvOcOut', 'mvEvOut', 'mvIvOut', 'mvOfOut', 'mvMfOut', 'mvGxOut', 'mvObOut', 'mvMpOut', 'mvArOut', 'mvScOut', 'mvHfOut', 'mvPsOut', 'mvPdfMsg'].forEach(function(id) { var e = document.getElementById(id); if (e) { e.style.display = id === 'mvSymbolActions' ? 'none' : ''; if (id !== 'mvSymbolActions') e.innerHTML = ''; } });
       }
       resultCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       if (btn) btn.disabled = true;
@@ -29914,20 +30339,53 @@ HTML_PAGE = r"""<!DOCTYPE html>
       h += '<div class="mv-lbl" style="margin:12px 0 2px">ENTRY / SL / TP FROM THE GAMMA LEVELS</div>' + planCards(d.plans) + optCards(d);
       return h + '<div style="margin-top:10px">' + commentsHtml(d.comments) + '</div>';
     }
+    function renderOb(d) {
+      var c = d.contract, ce = d.side === 'CE';
+      var col = d.active ? (ce ? '#1a7f4b' : '#c0392b') : (d.grade.indexOf('EXPENSIVE') === 0 ? '#b8651b' : '#8a8474');
+      var h = '<div class="mv-lbl" style="margin-bottom:6px">OPTIONS BUYING — ' + esc(d.tvSymbol) + ' <span style="color:#8a8474;font-weight:400">(' + esc(d.source) + ')</span></div>' +
+        '<div style="font-size:21px;font-weight:700;color:' + col + '">' + esc(d.grade) + (c && d.active ? ' — BUY ' + esc(d.base) + ' ' + n2(c.strike, 0) + ' ' + c.type : '') + '</div>' +
+        '<div style="font-size:13px;margin:4px 0 8px">' + esc(d.verdict) + '</div>' +
+        '<div class="mv-sum-row" style="margin:8px 0;grid-template-columns:repeat(auto-fit,minmax(100px,1fr))">' + sbox('SPOT', n2(d.spot)) + sbox('DIRECTION SCORE', (d.dirScore >= 0 ? '+' : '') + n2(d.dirScore, 2), d.dirScore >= 0.25 ? 'buy' : (d.dirScore <= -0.25 ? 'short' : '')) +
+        sbox('MODEL AGREEMENT', d.agreement + '%', d.agreement >= 70 ? 'buy' : (d.agreement < 55 ? 'short' : '')) + sbox('BUY-SUITABILITY', d.suitability + '/100', d.suitability >= 55 ? 'buy' : (d.suitability < 45 ? 'short' : '')) +
+        sbox('ATM IV', d.atmIV + '%') + sbox('REALISED (20d)', d.rv != null ? d.rv + '%' : '—') + sbox('IV / REALISED', d.ivRv != null ? n2(d.ivRv, 2) + '×' : '—', d.ivRv > 1.25 ? 'short' : (d.ivRv < 0.95 ? 'buy' : '')) + sbox('1h ATR', n2(d.atrH)) + '</div>';
+      if (!d.live) h += '<div style="font-size:12px;color:#b8651b;margin:2px 0 6px">⚠ No live option chain was reachable, so premiums are theoretical (Black-Scholes). Connect Zerodha or use a network that can reach NSE for live quotes.</div>';
+      if (c) {
+        h += '<div class="mv-lbl" style="margin:12px 0 2px">' + (d.active ? 'THE CONTRACT TO BUY' : 'CONTRACT TO BUY IF TRIGGERED') + ' — ' + esc(d.base) + ' ' + n2(c.strike, 0) + ' ' + c.type + ' · expiry ' + esc(c.expiry) + ' (' + c.dte + ' d) · ' + esc(c.moneyness) + ' · delta ' + (c.delta >= 0 ? '+' : '') + c.delta + ' · IV ' + c.iv + '%</div>' +
+          '<div class="mv-sum-row" style="margin:4px 0;grid-template-columns:repeat(auto-fit,minmax(105px,1fr))">' + sbox('ENTRY (premium)', n2(c.entry)) + sbox('STOP LOSS', n2(c.sl) + ' <span style="font-size:10px;color:#8a8474">−' + c.riskPct + '%</span>', 'short') +
+          sbox('TP1 (' + n2(c.rr1, 1) + 'R)', n2(c.tp1), 'buy') + sbox('TP2 (' + n2(c.rr2, 1) + 'R)', n2(c.tp2), 'buy') + sbox('BREAK-EVEN', n2(c.be) + ' <span style="font-size:10px;color:#8a8474">' + c.beMovePct + '%</span>') +
+          sbox('COST / LOT', c.costPerLot != null ? n2(c.costPerLot, 0) : '—') + sbox('MAX LOSS / LOT', c.maxLossPerLot != null ? n2(c.maxLossPerLot, 0) : '—', 'short') + sbox('DECAY / HOLD', c.thetaHoldPct + '%') + '</div>' +
+          '<div style="font-size:11.5px;color:#5b5648;margin-bottom:6px">Needs a ' + c.reqWin + '% hit-rate at TP1 to break even (random-walk odds ≈ ' + c.rwWin + '%). Planned hold ≈ ' + c.holdDays + ' day(s)' + (c.slCapped ? '; premium stop is tighter than the underlying stop — exit on whichever hits first' : '') + '.</div>';
+        h += '<div class="mv-lbl" style="margin:12px 0 2px">UNDERLYING LEVELS THAT DRIVE THE PREMIUM LEVELS</div>' + planCards(d.plans);
+      }
+      if (d.altSide) {
+        var a = d.altSide.contract;
+        h += '<div class="mv-lbl" style="margin:12px 0 2px">OPPOSITE SIDE — ' + n2(a.strike, 0) + ' ' + a.type + ' only after a 1h close ' + (a.type === 'CE' ? 'above' : 'below') + ' ' + n2(d.altSide.trigger) + '</div>' +
+          '<div class="mv-sum-row" style="margin:4px 0;grid-template-columns:repeat(auto-fit,minmax(105px,1fr))">' + sbox('ENTRY (premium)', n2(a.entry)) + sbox('STOP LOSS', n2(a.sl), 'short') + sbox('TP1', n2(a.tp1), 'buy') + sbox('TP2', n2(a.tp2), 'buy') + sbox('COST / LOT', a.costPerLot != null ? n2(a.costPerLot, 0) : '—') + '</div>';
+      }
+      h += '<div class="mv-lbl" style="margin:12px 0 3px">DIRECTION MODELS (score −1 bearish … +1 bullish)</div><div class="mv-tf-table-wrap"><table class="mv-tf-table"><thead><tr><th>Model</th><th>Score</th><th>Weight</th><th>Reading</th></tr></thead><tbody>' +
+        d.models.map(function(x) { return '<tr><td style="text-align:left">' + esc(x.name) + '</td><td class="' + (x.score > 0.15 ? 'mv-bias-bull' : (x.score < -0.15 ? 'mv-bias-bear' : '')) + '"><b>' + (x.score >= 0 ? '+' : '') + x.score + '</b></td><td>' + x.w + '</td><td style="text-align:left;font-size:11px">' + esc(x.why) + '</td></tr>'; }).join('') + '</tbody></table></div>';
+      if (d.missing && d.missing.length) h += '<div style="font-size:11.5px;color:#8a8474;margin-top:2px">Not available: ' + esc(d.missing.join('; ')) + '</div>';
+      h += '<div class="mv-lbl" style="margin:12px 0 3px">IS IT A GOOD TIME TO BUY OPTIONS? (0 = bad … 1 = good)</div><div class="mv-tf-table-wrap"><table class="mv-tf-table"><thead><tr><th>Factor</th><th>Score</th><th>Weight</th><th>Reading</th></tr></thead><tbody>' +
+        d.suit.map(function(x) { return '<tr><td style="text-align:left">' + esc(x.name) + '</td><td class="' + (x.score >= 0.6 ? 'mv-bias-bull' : (x.score <= 0.35 ? 'mv-bias-bear' : '')) + '"><b>' + x.score + '</b></td><td>' + x.w + '</td><td style="text-align:left;font-size:11px">' + esc(x.why) + '</td></tr>'; }).join('') + '</tbody></table></div>';
+      if (d.candidates && d.candidates.length) h += '<div class="mv-lbl" style="margin:12px 0 3px">CONTRACT RANKING (best first)</div><div class="mv-tf-table-wrap"><table class="mv-tf-table"><thead><tr><th>Contract</th><th>Expiry</th><th>Moneyness</th><th>Delta</th><th>Entry</th><th>SL</th><th>TP1</th><th>TP2</th><th>R:R</th><th>Decay</th><th>Break-even</th><th>Volume</th><th>Score</th></tr></thead><tbody>' +
+        d.candidates.map(function(x, i) { return '<tr' + (i === 0 ? ' style="font-weight:700;background:#f3f1ea"' : '') + '><td>' + n2(x.strike, 0) + ' ' + x.type + '</td><td>' + esc(x.expiry) + '</td><td>' + esc(x.moneyness) + '</td><td>' + (x.delta >= 0 ? '+' : '') + x.delta + '</td><td>' + n2(x.entry) + '</td><td>' + n2(x.sl) + '</td><td>' + n2(x.tp1) + '</td><td>' + n2(x.tp2) + '</td><td>' + n2(x.rr1, 1) + '</td><td>' + x.thetaHoldPct + '%</td><td>' + x.beMovePct + '%</td><td>' + (x.vol ? x.vol.toLocaleString() : '—') + '</td><td><b>' + x.score + '</b></td></tr>'; }).join('') + '</tbody></table></div>';
+      h += optCards({ structures: d.structures });
+      return h + '<div style="margin-top:10px">' + commentsHtml(d.comments) + '</div>';
+    }
     function runExtra(kind, btn) {
-      var out = document.getElementById({ quant: 'mvQuantOut', pred: 'mvPredOut', overall: 'mvOverallOut', algo: 'mvAlgoOut', sent: 'mvSentOut', flow: 'mvFlowOut', plan: 'mvPlanOut', bt: 'mvBtOut', sr: 'mvSrOut', rs: 'mvRsOut', mc: 'mvMcOut', vf: 'mvVfOut', se: 'mvSeOut', pa: 'mvPaOut', gp: 'mvGpOut', gs: 'mvGsOut', oc: 'mvOcOut', ev: 'mvEvOut', iv: 'mvIvOut', of: 'mvOfOut', mf: 'mvMfOut', gx: 'mvGxOut', mp: 'mvMpOut', ar: 'mvArOut', sc: 'mvScOut', hf: 'mvHfOut', ps: 'mvPsOut' }[kind]);
+      var out = document.getElementById({ quant: 'mvQuantOut', pred: 'mvPredOut', overall: 'mvOverallOut', algo: 'mvAlgoOut', sent: 'mvSentOut', flow: 'mvFlowOut', plan: 'mvPlanOut', bt: 'mvBtOut', sr: 'mvSrOut', rs: 'mvRsOut', mc: 'mvMcOut', vf: 'mvVfOut', se: 'mvSeOut', pa: 'mvPaOut', gp: 'mvGpOut', gs: 'mvGsOut', oc: 'mvOcOut', ev: 'mvEvOut', iv: 'mvIvOut', of: 'mvOfOut', mf: 'mvMfOut', gx: 'mvGxOut', ob: 'mvObOut', mp: 'mvMpOut', ar: 'mvArOut', sc: 'mvScOut', hf: 'mvHfOut', ps: 'mvPsOut' }[kind]);
       if (!curTv) { out.innerHTML = '<div class="mv-unavail">Run Analyse first.</div>'; return; }
-      out.innerHTML = '<div class="mv-unavail">' + ({ quant: 'Running quant analysis…', pred: 'Building predictions…', overall: 'Combining all analyses…', algo: 'Identifying the active algorithm…', sent: 'Reading sentiment (ratings, news, volatility)…', flow: 'Analysing order flow…', plan: 'Building the trade plan from every analysis…', bt: 'Replaying the plan over historical candles…', sr: 'Mapping support and resistance…', rs: 'Comparing with benchmarks…', mc: 'Simulating 3,000 price paths…', vf: 'Fitting the volatility model…', se: 'Computing seasonality…', pa: 'Scanning candlestick and chart patterns…', gp: 'Analysing gaps…', gs: 'Simulating delta-hedged straddles…', oc: 'Reading the option chain (OI, IV, max pain)…', ev: 'Building the event calendar…', iv: 'Loading several expiries and building the IV surface…', of: 'Measuring OI build-up and unwinding…', mf: 'Building the volume profile, delta and futures OI flow…', gx: 'Computing dealer gamma exposure by strike…', mp: 'Scanning sessions for pump-and-dump footprints…', ar: 'Measuring basis, parity, basket gaps and market-making edge…', sc: 'Scanning 5m scalp setups and backtesting them…', hf: 'Measuring micro-structure on 1-minute bars…', ps: 'Sizing the position…' }[kind]) + ' (fetches 5 timeframes, can take ~20s)</div>';
+      out.innerHTML = '<div class="mv-unavail">' + ({ quant: 'Running quant analysis…', pred: 'Building predictions…', overall: 'Combining all analyses…', algo: 'Identifying the active algorithm…', sent: 'Reading sentiment (ratings, news, volatility)…', flow: 'Analysing order flow…', plan: 'Building the trade plan from every analysis…', bt: 'Replaying the plan over historical candles…', sr: 'Mapping support and resistance…', rs: 'Comparing with benchmarks…', mc: 'Simulating 3,000 price paths…', vf: 'Fitting the volatility model…', se: 'Computing seasonality…', pa: 'Scanning candlestick and chart patterns…', gp: 'Analysing gaps…', gs: 'Simulating delta-hedged straddles…', oc: 'Reading the option chain (OI, IV, max pain)…', ev: 'Building the event calendar…', iv: 'Loading several expiries and building the IV surface…', of: 'Measuring OI build-up and unwinding…', mf: 'Building the volume profile, delta and futures OI flow…', gx: 'Computing dealer gamma exposure by strike…', ob: 'Running every model and ranking calls and puts…', mp: 'Scanning sessions for pump-and-dump footprints…', ar: 'Measuring basis, parity, basket gaps and market-making edge…', sc: 'Scanning 5m scalp setups and backtesting them…', hf: 'Measuring micro-structure on 1-minute bars…', ps: 'Sizing the position…' }[kind]) + ' (fetches 5 timeframes, can take ~20s)</div>';
       if (kind === 'ps' && !(parseFloat(document.getElementById('mvPsCap').value) > 0)) { out.innerHTML = '<div class="mv-unavail">Enter your trading capital first.</div>'; return; }
       btn.disabled = true;
-      fetch('/api/dashboard/' + ({ quant: 'quant', pred: 'predict', overall: 'overall', algo: 'algo', sent: 'sentiment', flow: 'orderflow', plan: 'tradeplan', bt: 'backtest', sr: 'srmap', rs: 'relstrength', mc: 'mcone', vf: 'volforecast', se: 'seasonality', pa: 'patterns', gp: 'gaps', gs: 'gammascalp', oc: 'optionchain', ev: 'events', iv: 'ivsurface', of: 'oiflow', mf: 'mprofile', gx: 'gex', mp: 'manipulation', ar: 'arbitrage', sc: 'scalping', hf: 'hft', ps: 'possize' }[kind]) + '?tv=' + encodeURIComponent(curTv) +
+      fetch('/api/dashboard/' + ({ quant: 'quant', pred: 'predict', overall: 'overall', algo: 'algo', sent: 'sentiment', flow: 'orderflow', plan: 'tradeplan', bt: 'backtest', sr: 'srmap', rs: 'relstrength', mc: 'mcone', vf: 'volforecast', se: 'seasonality', pa: 'patterns', gp: 'gaps', gs: 'gammascalp', oc: 'optionchain', ev: 'events', iv: 'ivsurface', of: 'oiflow', mf: 'mprofile', gx: 'gex', ob: 'optbuy', mp: 'manipulation', ar: 'arbitrage', sc: 'scalping', hf: 'hft', ps: 'possize' }[kind]) + '?tv=' + encodeURIComponent(curTv) +
         (kind === 'ps' ? psQuery() : '') + ((kind === 'oc' || kind === 'gx') ? '&exp=' + encodeURIComponent(document.getElementById('mvOcExp').value) : '') +
         ((kind === 'gs' && document.getElementById('mvGsIv') && document.getElementById('mvGsIv').value) ? '&iv=' + encodeURIComponent(document.getElementById('mvGsIv').value) : '') +
         ((kind === 'mc' && curPlan && curPlan.side) ? '&side=' + curPlan.side + '&entry=' + curPlan.entry + '&sl=' + curPlan.sl + '&tp1=' + curPlan.tp1 + '&tp2=' + curPlan.tp2 : ''))
         .then(function(r) { return r.json(); }).then(function(d) {
           btn.disabled = false;
           if (!d || !d.success) { out.innerHTML = '<div class="mv-unavail">' + esc((d && d.error) || 'Failed') + '</div>'; return; }
-          out.innerHTML = ({ quant: renderQuant, pred: renderPred, algo: renderAlgo, sent: renderSent, flow: renderFlow, plan: renderPlan, bt: renderBt, sr: renderSr, rs: renderRs, mc: renderMc, vf: renderVf, se: renderSe, pa: renderPa, gp: renderGp, gs: renderGs, oc: renderOc, ev: renderEv, iv: renderIv, of: renderOf, mf: renderMf, gx: renderGx, mp: renderMp, ar: renderAr, sc: renderSc, hf: renderHf, ps: renderPs, overall: renderOverall }[kind])(d);
+          out.innerHTML = ({ quant: renderQuant, pred: renderPred, algo: renderAlgo, sent: renderSent, flow: renderFlow, plan: renderPlan, bt: renderBt, sr: renderSr, rs: renderRs, mc: renderMc, vf: renderVf, se: renderSe, pa: renderPa, gp: renderGp, gs: renderGs, oc: renderOc, ev: renderEv, iv: renderIv, of: renderOf, mf: renderMf, gx: renderGx, ob: renderOb, mp: renderMp, ar: renderAr, sc: renderSc, hf: renderHf, ps: renderPs, overall: renderOverall }[kind])(d);
         }).catch(function() { btn.disabled = false; out.innerHTML = '<div class="mv-unavail">Network error.</div>'; });
     }
     var qBtn = document.getElementById('mvQuantBtn'), pBtn = document.getElementById('mvPredBtn');
@@ -29942,7 +30400,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     if (fBtn) fBtn.addEventListener('click', function() { runExtra('flow', fBtn); });
     var plBtn = document.getElementById('mvPlanBtn'), pdfBtn = document.getElementById('mvPdfBtn');
     if (plBtn) plBtn.addEventListener('click', function() { runExtra('plan', plBtn); });
-    [['mvBtBtn', 'bt'], ['mvSrBtn', 'sr'], ['mvRsBtn', 'rs'], ['mvMcBtn', 'mc'], ['mvVfBtn', 'vf'], ['mvSeBtn', 'se'], ['mvPaBtn', 'pa'], ['mvGpBtn', 'gp'], ['mvGsBtn', 'gs'], ['mvOcBtn', 'oc'], ['mvEvBtn', 'ev'], ['mvIvBtn', 'iv'], ['mvOfBtn', 'of'], ['mvMfBtn', 'mf'], ['mvGxBtn', 'gx'], ['mvMpBtn', 'mp'], ['mvArBtn', 'ar'], ['mvScBtn', 'sc'], ['mvHfBtn', 'hf'], ['mvPsBtn', 'ps']].forEach(function(x) {
+    [['mvBtBtn', 'bt'], ['mvSrBtn', 'sr'], ['mvRsBtn', 'rs'], ['mvMcBtn', 'mc'], ['mvVfBtn', 'vf'], ['mvSeBtn', 'se'], ['mvPaBtn', 'pa'], ['mvGpBtn', 'gp'], ['mvGsBtn', 'gs'], ['mvOcBtn', 'oc'], ['mvEvBtn', 'ev'], ['mvIvBtn', 'iv'], ['mvOfBtn', 'of'], ['mvMfBtn', 'mf'], ['mvGxBtn', 'gx'], ['mvObBtn', 'ob'], ['mvMpBtn', 'mp'], ['mvArBtn', 'ar'], ['mvScBtn', 'sc'], ['mvHfBtn', 'hf'], ['mvPsBtn', 'ps']].forEach(function(x) {
       var b = document.getElementById(x[0]);
       if (b) b.addEventListener('click', function() { runExtra(x[1], b); });
     });
