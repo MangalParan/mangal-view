@@ -12186,8 +12186,8 @@ _CX_WATCH_INR = [
 _CX_PROFILES = {'USD': {'watch': _CX_WATCH, 'cur': '$', 'min': 100, 'minNotional': 20.0, 'label': 'Crypto / Gold / US oil'},
                 'INR': {'watch': _CX_WATCH_INR, 'cur': '₹', 'min': 10000, 'minNotional': 1000.0, 'label': 'NSE stocks'}}
 _CX_META = {w['tv']: w for pr in _CX_PROFILES.values() for w in pr['watch']}
-_CX_STT = {'stock': 0.00025}      # intraday STT on the sell leg
-_CX_FEES = {'crypto': (0.0005, 0.0003), 'metal': (0.0002, 0.0002), 'energy': (0.0003, 0.0003), 'stock': (0.0004, 0.0003)}   # (fee, slippage) per side as a fraction of notional
+_CX_STT = {'stock': 0.00025, 'index': 0.000125}      # intraday STT on the sell leg
+_CX_FEES = {'crypto': (0.0005, 0.0003), 'metal': (0.0002, 0.0002), 'energy': (0.0003, 0.0003), 'stock': (0.0004, 0.0003), 'index': (0.0002, 0.0002), 'other': (0.0003, 0.0002)}   # (fee, slippage) per side as a fraction of notional
 _CX_CFG = {'riskPct': 1.0, 'maxNotional': 1.0, 'maxTotal': 2.0, 'dayLossPct': 3.0, 'maxTrades': 8, 'maxPos': 3, 'scan': 300, 'holdHrs': 8, 'maxHoldHrs': 24, 'fresh': 1500}
 _CX = {}
 _CX_LOCK = _threading.RLock()
@@ -12380,9 +12380,10 @@ def _cx_manage(st, sym):
     p['mark'] = cs[-1]['close']
     held = _zd_time.time() - p['openTs']
     r_now = (p['mark'] - p['fill']) * sg / max(p['risk0'] / p['units0'], 1e-9)
-    if held > _CX_CFG['maxHoldHrs'] * 3600:
+    cfg_ = st.get('cfg') or _CX_CFG
+    if held > cfg_['maxHoldHrs'] * 3600:
         _cx_close(st, sym, p['units'], p['mark'], 'maximum hold time')
-    elif held > _CX_CFG['holdHrs'] * 3600 and not p['tp1Hit'] and r_now < 0.2:
+    elif held > cfg_['holdHrs'] * 3600 and not p['tp1Hit'] and r_now < 0.2:
         _cx_close(st, sym, p['units'], p['mark'], 'time stop - no progress')
 
 def _cx_scan_and_trade(st):
@@ -12640,6 +12641,227 @@ def dashboard_cx_stop():
                 _pt_log(opt, 'Robot stopped.')
             _pt_save()
     return jsonify(_cx_combined(uid, pr))
+
+# --- 5m paper-trading robot: trades one symbol on the 5-minute Multi Model signal (Signal / Entry / SL / TP), INR or USD (simulated). ---
+_M5_CFG = {'riskPct': 1.0, 'maxNotional': 3.0, 'dayLossPct': 3.0, 'maxTrades': 10, 'minConf': 60, 'minAgree': 70, 'scan': 300, 'holdHrs': 2, 'maxHoldHrs': 8, 'fresh': 1500, 'cool': 900}
+_M5_THREADS = {}
+_M5_INDEX = ('NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'SENSEX')
+
+def _m5_meta(tv):
+    ex, sym = tv.split(':', 1)
+    up = sym.upper()
+    if ex in ('NSE', 'BSE'):
+        if up in _M5_INDEX:
+            lot = _GX_LOTS.get(up, 1)
+            return {'tv': tv, 'name': sym + ' (index, lot %d)' % lot, 'kind': 'index', 'cluster': tv, 'step': float(lot), 'inr': True}
+        return {'tv': tv, 'name': sym, 'kind': 'stock', 'cluster': tv, 'step': 1.0, 'inr': True}
+    if ex == 'MCX':
+        return None
+    if any(k in up for k in ('XAU', 'XAG', 'GOLD', 'SILVER')):
+        return {'tv': tv, 'name': sym, 'kind': 'metal', 'cluster': tv, 'step': 0.01, 'inr': False}
+    if any(k in up for k in ('OIL', 'WTI', 'BRENT', 'NATGAS', 'UKOIL')):
+        return {'tv': tv, 'name': sym, 'kind': 'energy', 'cluster': tv, 'step': 0.1, 'inr': False}
+    if ex in ('BINANCE', 'BYBIT', 'COINBASE', 'KRAKEN', 'BITSTAMP', 'OKX', 'BITFINEX', 'KUCOIN') or up.endswith(('USDT', 'USDC')):
+        return {'tv': tv, 'name': sym, 'kind': 'crypto', 'cluster': tv, 'step': 0.001, 'inr': False}
+    return {'tv': tv, 'name': sym, 'kind': 'other', 'cluster': tv, 'step': 0.01, 'inr': False}
+
+def _m5_key(uid, pr):
+    return 'M5%s:%s' % (pr, uid)
+
+def _m5_scan(st):
+    now = _zd_time.time()
+    st['lastScan'] = now
+    tv = st['tv']; meta = _CX_META[tv]
+    try:
+        r = _dash_multimodel(tv, ['5m'])
+        row = r['rows'][0]
+    except Exception as e:
+        _cx_log(st, '5m Multi Model failed: ' + str(e)[:100])
+        return
+    cs = _dash_candles(tv, '5m') or []
+    if not cs:
+        _cx_log(st, 'No 5m candles for %s' % tv)
+        return
+    age = now + (19800 if tv.startswith(('NSE:', 'BSE:')) else 0) - cs[-1]['time']
+    fresh = age <= _M5_CFG['fresh']
+    pl = row.get('plan')
+    cells = {k: (round(c['s'], 2) if c.get('s') is not None else None) for k, c in row['cells'].items()}
+    st['last'] = {'t': _cx_now().strftime('%d-%b %H:%M:%S'), 'side': row['side'], 'conf': row['conf'], 'score': row['score'], 'agree': row['agree'], 'plan': pl, 'cells': cells, 'fresh': fresh, 'price': cs[-1]['close']}
+    st['signals'].append({'t': _cx_now().strftime('%H:%M'), 'side': row['side'], 'conf': row['conf'], 'score': row['score'], 'entry': pl['entry'] if pl else None, 'sl': pl['sl'] if pl else None, 'tp1': pl['tp1'] if pl else None, 'tp2': pl['tp2'] if pl else None})
+    del st['signals'][:-40]
+    ist = _cx_now(); inr = st['profile'] == 'M5INR'
+    mi = ist.hour * 60 + ist.minute
+    entry_ok = (570 <= mi <= 885) if inr else True
+    p = st['pos'].get(tv)
+    sg_row = 1 if row['side'] == 'BUY' else (-1 if row['side'] == 'SELL' else 0)
+    if p:
+        r_now = (p['mark'] - p['fill']) * p['sg'] / max(p['risk0'] / p['units0'], 1e-9)
+        if sg_row and sg_row != p['sg'] and row['conf'] >= _M5_CFG['minConf'] and r_now < 0.5:
+            _cx_close(st, tv, p['units'], p['mark'], 'signal reversed to %s' % row['side'])
+        return
+    if not sg_row:
+        return
+    if row['conf'] < _M5_CFG['minConf'] or row['agree'] < _M5_CFG['minAgree']:
+        _cx_log(st, '%s signal skipped - confidence %d (need %d) / agreement %d%% (need %d%%)' % (row['side'], row['conf'], _M5_CFG['minConf'], row['agree'], _M5_CFG['minAgree']))
+        return
+    if not fresh:
+        _cx_log(st, '%s signal skipped - latest 5m bar is %.0f min old (market closed or feed stale)' % (row['side'], age / 60.0))
+        return
+    if not entry_ok or st['halted'] or st['tradesToday'] >= _M5_CFG['maxTrades'] or now < st['cool'].get(tv, 0) or not pl:
+        _cx_log(st, '%s signal skipped - %s' % (row['side'], 'outside entry hours' if not entry_ok else ('daily loss limit reached' if st['halted'] else ('daily trade limit reached' if st['tradesToday'] >= _M5_CFG['maxTrades'] else 'cooling down after a loss'))))
+        return
+    fee, slip = _CX_FEES[meta['kind']]
+    eq = _cx_equity(st)
+    fill = pl['entry'] * (1 + slip) if sg_row > 0 else pl['entry'] * (1 - slip)
+    dist = abs(fill - pl['sl'])
+    if dist <= 0 or dist / fill < 0.0003:
+        _cx_log(st, '%s signal skipped - stop too close to entry' % row['side'])
+        return
+    units = (eq * _M5_CFG['riskPct'] / 100.0) / dist
+    units = min(units, eq * _M5_CFG['maxNotional'] / fill)
+    units = math.floor(units / meta['step'] + 1e-9) * meta['step']
+    minn = 1000.0 if inr else 20.0
+    if units < meta['step'] or units * fill < minn:
+        _cx_log(st, '%s signal skipped - the capital is too small for even one %s (risk rule %.1f%%, position cap %.0fx equity)' % (row['side'], ('lot of %g' % meta['step']) if meta['step'] > 1 else 'unit', _M5_CFG['riskPct'], _M5_CFG['maxNotional']))
+        return
+    chg = fee * fill * units + (_CX_STT.get(meta['kind'], 0.0) * fill * units if sg_row < 0 else 0.0)
+    side = 'LONG' if sg_row > 0 else 'SHORT'
+    st['pos'][tv] = {'name': meta['name'], 'side': side, 'sg': sg_row, 'units': round(units, 8), 'units0': round(units, 8), 'fill': fill, 'entryChg': chg, 'sl': pl['sl'], 'stop': pl['sl'], 'tp1': pl['tp1'], 'tp2': pl['tp2'],
+                     'tp1Hit': False, 'atr': 1.5 * (pl.get('atr') or dist / 1.5), 'hw': fill, 'mark': fill, 'lastBar': cs[-1]['time'], 'openT': _cx_now().strftime('%d-%b %H:%M'), 'openTs': now, 'legs': [], 'risk0': dist * units,
+                     'grade': 'conf %d' % row['conf'], 'dir': row['score'], 'agree': row['agree'], 'suit': row['conf'], 'why': [k_ for k_, v_ in cells.items() if v_ is not None and v_ * sg_row >= 0.1][:6]}
+    st['tradesToday'] += 1
+    _cx_log(st, 'OPEN %s %s %g units at %.4f (SL %.4f, TP1 %.4f, TP2 %.4f, risk %s%.2f) - 5m Multi Model %s, score %+.2f, confidence %d, %d%% agreement. Supported by: %s' % (
+        side, meta['name'], units, fill, pl['sl'], pl['tp1'], pl['tp2'], st['cur'], dist * units, row['side'], row['score'], row['conf'], row['agree'], ', '.join(st['pos'][tv]['why']) or 'n/a'))
+
+def _m5_step(st):
+    now = _cx_now(); day = __import__('datetime').datetime.fromtimestamp(_zd_time.time(), __import__('datetime').timezone.utc).strftime('%Y-%m-%d')
+    if st['dayKey'] != day:
+        st['dayKey'] = day; st['dayStart'] = _cx_equity(st); st['dayPnl'] = 0.0; st['tradesToday'] = 0; st['halted'] = False
+    inr = st['profile'] == 'M5INR'
+    mi = now.hour * 60 + now.minute
+    mkt = (now.weekday() < 5 and 555 <= mi <= 930) if inr else True
+    for sym in list(st['pos']):
+        _cx_manage(st, sym)
+        if inr and sym in st['pos'] and (mi >= 915 or not mkt):
+            _cx_close(st, sym, st['pos'][sym]['units'], st['pos'][sym]['mark'], 'end-of-day square-off')
+    if not st['halted'] and st['dayPnl'] <= -st['dayStart'] * _M5_CFG['dayLossPct'] / 100.0:
+        st['halted'] = True; _cx_log(st, 'Daily loss limit reached (%.2f) - no new entries until 00:00 UTC' % st['dayPnl'])
+    if mkt and _zd_time.time() - st['lastScan'] >= _M5_CFG['scan']:
+        _m5_scan(st)
+    eq = _cx_equity(st)
+    st['status'] = 'halted for the day (loss limit)' if st['halted'] else ('in a trade' if st['pos'] else (('waiting for a signal' if not (inr and mi > 885) else 'no new entries - square-off at 15:15 IST') if mkt else 'market closed - resumes 09:15 IST'))
+    st['peak'] = max(st['peak'], eq); st['maxDD'] = max(st['maxDD'], st['peak'] - eq)
+    if not st['curve'] or abs(st['curve'][-1][1] - eq) > 0.01 or _zd_time.time() - st['curve'][-1][0] > 300:
+        st['curve'].append([round(_zd_time.time()), round(eq, 2)]); del st['curve'][:-400]
+    st['updated'] = now.strftime('%d-%b %H:%M:%S')
+
+def _m5_loop(key):
+    while True:
+        st = _CX.get(key)
+        if not st or not st.get('running'):
+            break
+        try:
+            _m5_step(st)
+        except Exception as e:
+            _cx_log(st, 'engine error: ' + str(e)[:120])
+        _cx_save()
+        _zd_time.sleep(30)
+    _M5_THREADS.pop(key, None)
+
+def _m5_ensure(uid, pr):
+    _cx_ensure(uid, 'USD')     # loads the saved accounts
+    key = _m5_key(uid, pr)
+    with _CX_LOCK:
+        st = _CX.get(key)
+        if st and st.get('running') and key not in _M5_THREADS:
+            _CX_META.setdefault(st['tv'], _m5_meta(st['tv']))
+            st.setdefault('signals', []); st.setdefault('cfg', _M5_CFG)
+            t = _threading.Thread(target=_m5_loop, args=(key,), daemon=True, name='paper-m5-%s' % key)
+            _M5_THREADS[key] = t
+            t.start()
+        return st
+
+def _m5_pr():
+    pr = (request.args.get('profile') or (request.get_json(silent=True) or {}).get('profile') or 'USD').upper()
+    return pr if pr in ('INR', 'USD') else 'USD'
+
+def _m5_out(uid, pr):
+    st = _m5_ensure(uid, pr)
+    out = {'success': True, 'exists': bool(st), 'profile': pr, 'cur': '₹' if pr == 'INR' else '$', 'cfg': _M5_CFG}
+    if st:
+        v = _cx_view(st)
+        v['cfg'] = _M5_CFG
+        out['state'] = v
+    return out
+
+@app.route('/api/dashboard/m5trade/status', methods=['GET'])
+@login_required
+def dashboard_m5_status():
+    return jsonify(_m5_out(session.get('user_id'), _m5_pr()))
+
+@app.route('/api/dashboard/m5trade/start', methods=['POST'])
+@login_required
+def dashboard_m5_start():
+    import re as _re
+    uid = session.get('user_id')
+    body = request.get_json(silent=True) or {}
+    pr = _m5_pr(); cur = '₹' if pr == 'INR' else '$'
+    tv = str(body.get('tv') or '').strip().upper()
+    if not _re.fullmatch(_DASH_TV_SYM_RE, tv):
+        return jsonify({'success': False, 'error': 'Run Analyse on a symbol first.'}), 400
+    meta = _m5_meta(tv)
+    if not meta:
+        return jsonify({'success': False, 'error': 'MCX symbols are not supported by the 5m robot.'}), 400
+    if meta['inr'] != (pr == 'INR'):
+        return jsonify({'success': False, 'error': ('%s is not an NSE/BSE symbol - use the USD button for it.' if pr == 'INR' else '%s is an NSE/BSE symbol - use the INR button for it.') % tv}), 400
+    try:
+        cap = float(body.get('capital'))
+    except Exception:
+        cap = 0.0
+    lo = 10000 if pr == 'INR' else 100
+    if not (lo <= cap <= 1e10):
+        return jsonify({'success': False, 'error': 'Enter capital between %s%s and %s%s.' % (cur, format(lo, ','), cur, format(10 ** 10, ','))}), 400
+    cs = _dash_candles(tv, '5m')
+    if not cs:
+        return jsonify({'success': False, 'error': 'No price data for ' + tv}), 502
+    if meta['step'] > 1:
+        need = meta['step'] * cs[-1]['close'] / _M5_CFG['maxNotional']
+        if cap < need:
+            return jsonify({'success': False, 'error': 'One %s lot is worth about %s%s; with the %.0fx position cap you need at least %s%s of capital.' % (tv.split(':')[1], cur, format(round(meta['step'] * cs[-1]['close']), ','), _M5_CFG['maxNotional'], cur, format(round(need), ','))}), 400
+    old = _m5_ensure(uid, pr)
+    if old and old.get('running'):
+        return jsonify({'success': False, 'error': 'The 5m robot is already running on %s - stop it first.' % old['tv']}), 409
+    with _CX_LOCK:
+        _CX_META.setdefault(tv, meta)
+        st = {'profile': 'M5' + pr, 'cur': cur, 'tv': tv, 'capital': cap, 'realized': 0.0, 'running': True, 'status': 'starting', 'pos': {}, 'trades': [], 'log': [], 'curve': [[round(_zd_time.time()), cap]], 'peak': cap, 'maxDD': 0.0, 'dayKey': '',
+              'dayStart': cap, 'dayPnl': 0.0, 'tradesToday': 0, 'halted': False, 'pending': {}, 'scans': {}, 'cool': {}, 'lastScan': 0, 'started': _cx_now().strftime('%d-%b %H:%M'), 'updated': '', 'signals': [], 'last': None, 'cfg': _M5_CFG}
+        _cx_log(st, '5m robot started on %s with %s%.2f (simulated). It follows the 5m Multi Model: enters on BUY/SELL with confidence >= %d and agreement >= %d%%, risks %.1f%% of equity per trade (position capped at %.0fx equity), uses the model\'s SL / TP1 / TP2, sells half at TP1, daily loss limit %.0f%%.%s' % (
+            tv, cur, cap, _M5_CFG['minConf'], _M5_CFG['minAgree'], _M5_CFG['riskPct'], _M5_CFG['maxNotional'], _M5_CFG['dayLossPct'], ' Intraday only, square-off 15:15 IST.' if pr == 'INR' else ''))
+        _CX[_m5_key(uid, pr)] = st
+    _cx_save()
+    _m5_ensure(uid, pr)
+    return jsonify(_m5_out(uid, pr))
+
+@app.route('/api/dashboard/m5trade/stop', methods=['POST'])
+@login_required
+def dashboard_m5_stop():
+    uid = session.get('user_id')
+    pr = _m5_pr()
+    st = _m5_ensure(uid, pr)
+    if not st:
+        return jsonify({'success': False, 'error': 'No 5m paper-trading account.'}), 404
+    st['running'] = False
+    for sym in list(st['pos']):
+        try:
+            _cx_manage(st, sym)
+        except Exception:
+            pass
+        if sym in st['pos']:
+            _cx_close(st, sym, st['pos'][sym]['units'], st['pos'][sym]['mark'], 'robot stopped by user')
+    st['status'] = 'stopped'
+    _cx_log(st, 'Robot stopped.')
+    _cx_save()
+    return jsonify(_m5_out(uid, pr))
 
 # --- Stocks Investing tab: pick a category (Momentum / Positional F&O /
 # Intraday F&O), rank the universe with the existing _tg_scan logic (same
@@ -30357,9 +30579,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div style="margin-top:10px;padding-top:10px;border-top:1px solid #e6e1d6;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
           <button class="mv-analyse-btn" id="mvPtBtn" type="button">Paper trade (INR): Nifty options &amp; NSE stocks</button>
           <button class="mv-analyse-btn" id="mvCxBtn" type="button">Paper trade (USD): Crypto, Gold, Oil</button>
+          <button class="mv-analyse-btn" id="mvM5InrBtn" type="button" title="Trades the symbol above on the 5m Multi Model signal, in rupees">Paper trade 5m (INR)</button>
+          <button class="mv-analyse-btn" id="mvM5UsdBtn" type="button" title="Trades the symbol above on the 5m Multi Model signal, in dollars">Paper trade 5m (USD)</button>
         </div>
         <div id="mvPtOut"></div>
         <div id="mvCxOut"></div>
+        <div id="mvM5Out"></div>
       </div>
       <div class="mv-card" id="mvSymbolResult" style="display:none">
         <div class="mv-chain-title" id="mvSymbolTitle">—</div>
@@ -31606,6 +31831,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     function paperOpen(pr) {
       var P = PAPER[pr], out = document.getElementById(P.out), other = document.getElementById(pr === 'USD' ? PAPER.INR.out : PAPER.USD.out);
       if (other) other.innerHTML = '';
+      var m5o = document.getElementById('mvM5Out'); if (m5o) m5o.innerHTML = '';
       var cap0 = ''; try { cap0 = localStorage.getItem(P.key) || ''; } catch (e) {}
       out.innerHTML = '<div class="mv-lbl" style="margin:10px 0 6px">' + P.title + ' <span style="color:#8a8474;font-weight:400">(' + P.sub + ')</span></div>' +
         '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><input id="mvPaperCap' + pr + '" type="number" min="' + P.min + '" step="' + P.step + '" placeholder="' + P.ph + '" value="' + esc(cap0) + '" style="width:150px;padding:6px 8px;border:1px solid #e6e1d6;border-radius:8px;font-size:13px">' +
@@ -31629,6 +31855,65 @@ HTML_PAGE = r"""<!DOCTYPE html>
       var a = document.getElementById('mvPtBtn'), b = document.getElementById('mvCxBtn');
       if (a) a.addEventListener('click', function() { paperOpen('INR'); });
       if (b) b.addEventListener('click', function() { paperOpen('USD'); });
+    })();
+    var M5 = { INR: { cur: '₹', min: 10000, step: 1000, key: 'mvM5CapINR', hint: 'NSE / BSE symbols (stocks, Nifty, Bank Nifty…), intraday, square-off 15:15 IST.' },
+               USD: { cur: '$', min: 100, step: 100, key: 'mvM5CapUSD', hint: 'Crypto, gold, oil and other non-NSE symbols, trades around the clock.' } };
+    var m5Timer = null;
+    function m5Html(d) {
+      var s = d.state, cur = d.cur, L = s.last, c = s.cfg;
+      var h = '';
+      if (L) {
+        var col = L.side === 'BUY' ? '#1a7f4b' : (L.side === 'SELL' ? '#c0392b' : '#8a8474'), p = L.plan;
+        h += '<div class="mv-lbl" style="margin:10px 0 2px">LATEST 5m MULTI MODEL SIGNAL (' + esc(L.t) + ')' + (L.fresh ? '' : ' — <span style="color:#b8651b">market closed / stale feed, no entries</span>') + '</div>' +
+          '<div class="mv-sum-row" style="margin:4px 0;grid-template-columns:repeat(auto-fit,minmax(95px,1fr))">' + sbox('SIGNAL', '<span style="color:' + col + '">' + esc(L.side) + '</span>') + sbox('CONFIDENCE', L.conf + (L.conf >= c.minConf ? '' : ' <span style="font-size:10px;color:#8a8474">&lt; ' + c.minConf + '</span>')) + sbox('SCORE', (L.score >= 0 ? '+' : '') + L.score) + sbox('AGREEMENT', L.agree + '%') + sbox('PRICE', n2(L.price)) +
+          (p ? sbox('ENTRY', n2(p.entry)) + sbox('SL', n2(p.sl), 'short') + sbox('TP1', n2(p.tp1), 'buy') + sbox('TP2', n2(p.tp2), 'buy') : '') + '</div>';
+      } else h += '<div style="font-size:12.5px;color:#5b5648;margin-top:8px">Waiting for the first 5m Multi Model scan…</div>';
+      h += cxHtml(s);
+      if ((s.signals || []).length) h += '<div class="mv-lbl" style="margin:10px 0 3px">RECENT SIGNALS (newest first)</div><div class="mv-tf-table-wrap"><table class="mv-tf-table"><thead><tr><th>Time</th><th>Signal</th><th>Confidence</th><th>Score</th><th>Entry</th><th>SL</th><th>TP1</th><th>TP2</th></tr></thead><tbody>' +
+        s.signals.slice().reverse().slice(0, 12).map(function(x) { return '<tr><td>' + esc(x.t) + '</td><td class="' + (x.side === 'BUY' ? 'mv-bias-bull' : (x.side === 'SELL' ? 'mv-bias-bear' : '')) + '"><b>' + esc(x.side) + '</b></td><td>' + x.conf + '</td><td>' + (x.score >= 0 ? '+' : '') + x.score + '</td><td>' + (x.entry != null ? n2(x.entry) : '—') + '</td><td>' + (x.sl != null ? n2(x.sl) : '—') + '</td><td>' + (x.tp1 != null ? n2(x.tp1) : '—') + '</td><td>' + (x.tp2 != null ? n2(x.tp2) : '—') + '</td></tr>'; }).join('') + '</tbody></table></div>';
+      return h + '<div style="font-size:11px;color:#8a8474;margin-top:8px">Rules: every ' + Math.round(c.scan / 60) + ' minutes the robot reads the 5m Multi Model for ' + esc(s.tv) + '. It enters on BUY / SELL only when confidence ≥ ' + c.minConf + ' and agreement ≥ ' + c.minAgree + '%, using the model\'s Entry, SL, TP1 and TP2; risks ' + c.riskPct + '% of equity per trade (position value capped at ' + c.maxNotional + '× equity); sells half at TP1 then moves the stop to cost and trails; exits on the opposite signal, a ' + c.holdHrs + ' h no-progress time stop, and (INR) 15:15 IST square-off; stops for the day after a ' + c.dayLossPct + '% loss and waits ' + Math.round(c.cool / 60) + ' min after a losing trade. Fees, STT and slippage are charged. It runs on the server, so it keeps trading if you close this page; the 5m Multi Model table on the page needs the page open. Simulation only — 5m signals are noisy, expect losing trades and days; past paper results do not guarantee profit with real money.</div>';
+    }
+    function m5Fetch(pr) {
+      fetch('/api/dashboard/m5trade/status?profile=' + pr).then(function(r) { return r.json(); }).then(function(d) {
+        var body = document.getElementById('mvM5Body' + pr); if (!body) return;
+        var startB = document.getElementById('mvM5Start' + pr), stopB = document.getElementById('mvM5Stop' + pr), cap = document.getElementById('mvM5Cap' + pr);
+        if (!d || !d.success) { body.innerHTML = '<div class="mv-unavail">' + esc((d && d.error) || 'Failed') + '</div>'; return; }
+        if (!d.exists) { body.innerHTML = '<div style="font-size:12.5px;color:#5b5648">Click <b>Start trading</b>: the robot trades <b>' + esc(curTv || 'the symbol from Analyse') + '</b> on the 5m Multi Model signal (Signal, Entry, SL, TP) and shows position, P&amp;L and history here. It also switches on the 5m Multi Model table above. Money is simulated.</div>'; startB.disabled = false; stopB.disabled = true; cap.disabled = false; return; }
+        var run = !!d.state.running; startB.disabled = run; stopB.disabled = !run; cap.disabled = run;
+        body.innerHTML = m5Html(d);
+      }).catch(function() {});
+    }
+    function m5Open(pr) {
+      var P = M5[pr], out = document.getElementById('mvM5Out');
+      ['mvPtOut', 'mvCxOut'].forEach(function(id) { var e = document.getElementById(id); if (e) e.innerHTML = ''; });
+      var cap0 = ''; try { cap0 = localStorage.getItem(P.key) || ''; } catch (e) {}
+      out.innerHTML = '<div class="mv-lbl" style="margin:10px 0 6px">PAPER TRADING 5m (' + pr + ') <span style="color:#8a8474;font-weight:400">(' + P.hint + ' Symbol: <b>' + esc(curTv || 'none — run Analyse first') + '</b>)</span></div>' +
+        '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><input id="mvM5Cap' + pr + '" type="number" min="' + P.min + '" step="' + P.step + '" placeholder="Capital (' + P.cur + ')" value="' + esc(cap0) + '" style="width:150px;padding:6px 8px;border:1px solid #e6e1d6;border-radius:8px;font-size:13px">' +
+        '<button class="mv-analyse-btn" id="mvM5Start' + pr + '" type="button">Start trading</button><button class="mv-analyse-btn" id="mvM5Stop' + pr + '" type="button" disabled>Stop &amp; square off</button><span id="mvM5Msg' + pr + '" style="font-size:12px;color:#c0392b"></span></div><div id="mvM5Body' + pr + '" style="margin-top:8px"></div>';
+      document.getElementById('mvM5Start' + pr).addEventListener('click', function() {
+        var cap = parseFloat(document.getElementById('mvM5Cap' + pr).value), msg = document.getElementById('mvM5Msg' + pr);
+        if (!curTv) { msg.textContent = 'Run Analyse on a symbol first.'; return; }
+        if (!(cap >= P.min)) { msg.textContent = 'Enter capital of at least ' + P.cur + P.min.toLocaleString() + '.'; return; }
+        try { localStorage.setItem(P.key, String(cap)); } catch (e) {}
+        msg.textContent = '';
+        fetch('/api/dashboard/m5trade/start', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ capital: cap, profile: pr, tv: curTv }) })
+          .then(function(r) { return r.json(); }).then(function(d) {
+            if (!d.success) { msg.textContent = d.error || 'Failed'; }
+            else { var mb = document.getElementById('mvMm5Btn'); if (mb && !mm5.timer) mb.click(); }
+            m5Fetch(pr);
+          }).catch(function() { msg.textContent = 'Network error.'; });
+      });
+      document.getElementById('mvM5Stop' + pr).addEventListener('click', function() {
+        fetch('/api/dashboard/m5trade/stop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ profile: pr }) }).then(function(r) { return r.json(); }).then(function() { m5Fetch(pr); });
+      });
+      m5Fetch(pr);
+      if (m5Timer) clearInterval(m5Timer);
+      m5Timer = setInterval(function() { if (!document.getElementById('mvM5Body' + pr)) { clearInterval(m5Timer); m5Timer = null; return; } m5Fetch(pr); }, 8000);
+    }
+    (function() {
+      var a = document.getElementById('mvM5InrBtn'), b = document.getElementById('mvM5UsdBtn');
+      if (a) a.addEventListener('click', function() { m5Open('INR'); });
+      if (b) b.addEventListener('click', function() { m5Open('USD'); });
     })();
     function runExtra(kind, btn) {
       var out = document.getElementById({ quant: 'mvQuantOut', pred: 'mvPredOut', overall: 'mvOverallOut', algo: 'mvAlgoOut', sent: 'mvSentOut', flow: 'mvFlowOut', plan: 'mvPlanOut', bt: 'mvBtOut', sr: 'mvSrOut', rs: 'mvRsOut', mc: 'mvMcOut', vf: 'mvVfOut', se: 'mvSeOut', pa: 'mvPaOut', gp: 'mvGpOut', gs: 'mvGsOut', oc: 'mvOcOut', ev: 'mvEvOut', iv: 'mvIvOut', of: 'mvOfOut', mf: 'mvMfOut', gx: 'mvGxOut', ob: 'mvObOut', vp: 'mvVpOut', mm: 'mvMmOut', mp: 'mvMpOut', ar: 'mvArOut', sc: 'mvScOut', hf: 'mvHfOut', ps: 'mvPsOut' }[kind]);
