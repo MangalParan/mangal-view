@@ -11560,6 +11560,105 @@ def _dash_optbuy(tv, which=0, pre=None):
             'models': comps, 'suit': suit, 'missing': missing, 'contract': best, 'candidates': table, 'plans': plans, 'altSide': ({'contract': alt_side['best'], 'trigger': r2(alt_side['trigger']), 'plan': alt_side['plan']} if alt_side else None),
             'structures': structures, 'source': chains[0]['source'], 'live': live, 'base': base, 'comments': C}
 
+# --- Symbol tab: Volume-Price table. Price move x volume change -> long build-up / short build-up / long unwinding / short covering per timeframe. ---
+_VP_TFS = ['1d', '1h', '30m', '15m', '5m']
+_VP_W = {'1d': 0.15, '1h': 0.25, '30m': 0.20, '15m': 0.20, '5m': 0.20}
+_VP_SIG = {(1, 1): 'LONG BUILDUP', (-1, 1): 'SHORT BUILDUP', (-1, -1): 'LONG UNWINDING', (1, -1): 'SHORT COVERING'}
+_VP_VAL = {'LONG BUILDUP': 1.0, 'SHORT COVERING': 0.5, 'LONG UNWINDING': -0.5, 'SHORT BUILDUP': -1.0}
+
+def _vp_classify(closes, vols, atr, n_move, n_base):
+    """Classify the last n_move completed bars: price change versus the bar n_move earlier, volume versus the n_base bars before them."""
+    if len(closes) < n_move + n_base + 1:
+        return None
+    c1, c0 = closes[-1], closes[-1 - n_move]
+    cur = sum(vols[-n_move:]) / n_move
+    base_v = vols[-(n_move + n_base):-n_move]
+    base = sum(base_v) / len(base_v)
+    if c0 <= 0 or base <= 0:
+        return None
+    chg = (c1 - c0) / c0 * 100
+    ratio = cur / base
+    pdir = 1 if c1 > c0 else -1
+    vdir = 1 if ratio >= 1.0 else -1
+    sig = _VP_SIG[(pdir, vdir)]
+    mv = abs(c1 - c0) / atr if atr > 0 else 0.0
+    vdev = ratio if vdir > 0 else (1.0 / ratio if ratio > 0 else 9.0)
+    strength = 'STRONG' if (mv >= 1.0 and vdev >= 1.5) else ('WEAK' if (mv < 0.3 or vdev < 1.1) else 'MODERATE')
+    return {'signal': sig, 'chg': round(chg, 2), 'volRatio': round(ratio, 2), 'moveAtr': round(mv, 2), 'strength': strength,
+            'val': _VP_VAL[sig] * {'STRONG': 1.0, 'MODERATE': 0.65, 'WEAK': 0.3}[strength]}
+
+def _dash_volprice(tv):
+    src = tv + '1!' if tv in ('NSE:NIFTY', 'NSE:BANKNIFTY') else tv   # index volume is a constituent sum; futures carry the real flow
+    cdl = {}
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+    with _TPE(max_workers=len(_VP_TFS)) as ex:
+        futs = {tf: ex.submit(_dash_candles, src, tf) for tf in _VP_TFS}
+        cdl = {tf: f.result() for tf, f in futs.items()}
+    rows, wsum, sc = [], 0.0, 0.0
+    novol = 0
+    for tf in _VP_TFS:
+        cs = cdl.get(tf) or []
+        if len(cs) < 40:
+            rows.append({'tf': tf, 'error': 'not enough candles'})
+            continue
+        cs = cs[:-1]   # drop the bar that is still forming: its volume is incomplete
+        vols = [c.get('volume', 0) or 0 for c in cs]
+        if sum(vols[-60:]) <= 0:
+            novol += 1
+            rows.append({'tf': tf, 'error': 'no volume data'})
+            continue
+        closes = [c['close'] for c in cs]
+        trs = [max(cs[i]['high'] - cs[i]['low'], abs(cs[i]['high'] - closes[i - 1]), abs(cs[i]['low'] - closes[i - 1])) for i in range(1, len(cs))]
+        atr = sum(trs[-14:]) / 14
+        bar = _vp_classify(closes, vols, atr, 1, 20)
+        swing = _vp_classify(closes, vols, atr, 5, 20)
+        if not bar or not swing:
+            rows.append({'tf': tf, 'error': 'not enough candles'})
+            continue
+        rows.append({'tf': tf, 'close': round(closes[-1], 2), 'bar': bar, 'swing': swing})
+        v = 0.4 * bar['val'] + 0.6 * swing['val']
+        wsum += _VP_W[tf]
+        sc += _VP_W[tf] * v
+    ok = [r for r in rows if 'bar' in r]
+    if not ok:
+        return {'error': 'No volume data for ' + src + ' (index and FX symbols often carry none).'}
+    score = sc / wsum
+    bias = 'BULLISH' if score >= 0.25 else ('BEARISH' if score <= -0.25 else 'MIXED / NEUTRAL')
+    cnt = {}
+    for r in ok:
+        cnt[r['swing']['signal']] = cnt.get(r['swing']['signal'], 0) + 1
+    dom = max(cnt.items(), key=lambda kv: kv[1])
+    C = []
+    C.append({'title': 'Verdict', 'text': '%s (volume-price score %+.2f, -1 bearish ... +1 bullish). On the 5-bar view, %d of %d timeframes read %s.' % (bias, score, dom[1], len(ok), dom[0])})
+    C.append({'title': 'How to read the table', 'text': 'Price up + volume up = LONG BUILDUP (fresh buying, bullish). Price down + volume up = SHORT BUILDUP (fresh selling, bearish). Price down + volume down = LONG UNWINDING (longs exiting, weak selloff). Price up + volume down = SHORT COVERING (rally driven by shorts exiting, less reliable). "Last bar" compares the last completed bar with the average of the 20 bars before it; "Last 5 bars" compares the 5-bar price change and average volume with the 20 bars before those. Strength: STRONG = move of at least 1 ATR on volume 1.5x (or 0.67x) normal.'})
+    ups = [r['tf'].upper() for r in ok if r['swing']['signal'] in ('LONG BUILDUP',)]
+    dns = [r['tf'].upper() for r in ok if r['swing']['signal'] in ('SHORT BUILDUP',)]
+    if ups and dns:
+        al = 'Timeframes disagree: long build-up on %s but short build-up on %s - a pullback within a trend or a trend change; wait for the shorter frames to agree with the longer ones.' % (', '.join(ups), ', '.join(dns))
+    elif len(set(r['swing']['signal'] for r in ok)) == 1:
+        al = 'All timeframes agree on %s - the cleanest read.' % ok[0]['swing']['signal']
+    else:
+        al = 'Mixed readings across timeframes; the higher timeframes (1D, 1H) set the context and the 5m/15m rows time the entry.'
+    C.append({'title': 'Alignment', 'text': al})
+    C.append({'title': 'Caution', 'text': 'True build-up and unwinding are defined with open interest. This table uses VOLUME as the participation measure, so it shows how forcefully price is moving, not whether positions are being opened or closed (see "OI build-up flow" for that where option data is reachable). Source: %s. The still-forming bar is excluded. Educational model, not financial advice.' % src})
+    return {'rows': rows, 'score': round(score, 2), 'bias': bias, 'source': src, 'comments': C}
+
+@app.route('/api/dashboard/volprice', methods=['GET'])
+@login_required
+def dashboard_volprice():
+    import re as _re
+    tv = (request.args.get('tv') or '').strip().upper()
+    if not _re.fullmatch(_DASH_TV_SYM_RE, tv):
+        return jsonify({'success': False, 'error': 'Run Analyse first'}), 400
+    try:
+        r = _dash_volprice(tv)
+    except Exception as e:
+        return jsonify({'success': False, 'error': 'Volume-price analysis failed: ' + str(e)[:200]}), 500
+    if r.get('error'):
+        return jsonify({'success': False, 'error': r['error']}), 502
+    r.update({'success': True, 'tvSymbol': tv})
+    return jsonify(r)
+
 @app.route('/api/dashboard/optbuy', methods=['GET'])
 @login_required
 def dashboard_optbuy():
@@ -30135,6 +30234,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <button class="mv-analyse-btn" id="mvMfBtn" type="button">Market profile &amp; volume flow</button>
             <span style="display:inline-flex;gap:4px;align-items:center"><button class="mv-analyse-btn" id="mvGxBtn" type="button">GEX (gamma exposure)</button></span>
             <button class="mv-analyse-btn" id="mvObBtn" type="button">Options buying</button>
+            <button class="mv-analyse-btn" id="mvVpBtn" type="button">Volume-Price</button>
             <button class="mv-analyse-btn" id="mvScBtn" type="button">Scalping</button>
             <button class="mv-analyse-btn" id="mvHfBtn" type="button">High frequency analysis</button>
             <span style="display:inline-flex;gap:4px;align-items:center;flex-wrap:wrap"><button class="mv-analyse-btn" id="mvPsBtn" type="button">Position size</button>
@@ -30170,6 +30270,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <div id="mvMfOut" style="margin-top:12px"></div>
           <div id="mvGxOut" style="margin-top:12px"></div>
           <div id="mvObOut" style="margin-top:12px"></div>
+          <div id="mvVpOut" style="margin-top:12px"></div>
           <div id="mvScOut" style="margin-top:12px"></div>
           <div id="mvHfOut" style="margin-top:12px"></div>
           <div id="mvPsOut" style="margin-top:12px"></div>
@@ -30417,7 +30518,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       body.innerHTML = '<div class="mv-unavail">Analysing…</div>';
       if (free) {
         curTv = null; curPlan = null;
-        ['mvSymbolActions', 'mvQuantOut', 'mvPredOut', 'mvOverallOut', 'mvAlgoOut', 'mvSentOut', 'mvFlowOut', 'mvPlanOut', 'mvBtOut', 'mvSrOut', 'mvRsOut', 'mvMcOut', 'mvVfOut', 'mvSeOut', 'mvPaOut', 'mvGpOut', 'mvGsOut', 'mvOcOut', 'mvEvOut', 'mvIvOut', 'mvOfOut', 'mvMfOut', 'mvGxOut', 'mvObOut', 'mvMpOut', 'mvArOut', 'mvScOut', 'mvHfOut', 'mvPsOut', 'mvPdfMsg'].forEach(function(id) { var e = document.getElementById(id); if (e) { e.style.display = id === 'mvSymbolActions' ? 'none' : ''; if (id !== 'mvSymbolActions') e.innerHTML = ''; } });
+        ['mvSymbolActions', 'mvQuantOut', 'mvPredOut', 'mvOverallOut', 'mvAlgoOut', 'mvSentOut', 'mvFlowOut', 'mvPlanOut', 'mvBtOut', 'mvSrOut', 'mvRsOut', 'mvMcOut', 'mvVfOut', 'mvSeOut', 'mvPaOut', 'mvGpOut', 'mvGsOut', 'mvOcOut', 'mvEvOut', 'mvIvOut', 'mvOfOut', 'mvMfOut', 'mvGxOut', 'mvObOut', 'mvVpOut', 'mvMpOut', 'mvArOut', 'mvScOut', 'mvHfOut', 'mvPsOut', 'mvPdfMsg'].forEach(function(id) { var e = document.getElementById(id); if (e) { e.style.display = id === 'mvSymbolActions' ? 'none' : ''; if (id !== 'mvSymbolActions') e.innerHTML = ''; } });
       }
       resultCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       if (btn) btn.disabled = true;
@@ -31150,6 +31251,17 @@ HTML_PAGE = r"""<!DOCTYPE html>
       h += '<div class="mv-lbl" style="margin:12px 0 2px">ENTRY / SL / TP FROM THE GAMMA LEVELS</div>' + planCards(d.plans) + optCards(d);
       return h + '<div style="margin-top:10px">' + commentsHtml(d.comments) + '</div>';
     }
+    function renderVp(d) {
+      var colr = function(s) { return s === 'LONG BUILDUP' ? 'mv-bias-bull' : (s === 'SHORT BUILDUP' ? 'mv-bias-bear' : ''); };
+      var sty = function(s) { return s === 'SHORT COVERING' ? 'color:#1a7f4b' : (s === 'LONG UNWINDING' ? 'color:#c0392b' : ''); };
+      var cell = function(x) { return x ? '<td class="' + colr(x.signal) + '" style="' + sty(x.signal) + '"><b>' + esc(x.signal) + '</b><div style="font-size:10px;color:#8a8474;font-weight:400">' + esc(x.strength) + '</div></td><td>' + (x.chg >= 0 ? '+' : '') + x.chg + '%</td><td>' + x.volRatio + '×</td>' : '<td colspan="3">—</td>'; };
+      var h = '<div class="mv-lbl" style="margin-bottom:6px">VOLUME-PRICE — ' + esc(d.tvSymbol) + ' <span style="color:#8a8474;font-weight:400">(' + esc(d.source) + ')</span></div>' +
+        '<div style="font-size:19px;font-weight:700;color:' + (d.score >= 0.25 ? '#1a7f4b' : (d.score <= -0.25 ? '#c0392b' : '#8a8474')) + '">' + esc(d.bias) + ' <span style="font-size:13px;font-weight:400;color:#5b5648">(score ' + (d.score >= 0 ? '+' : '') + d.score + ')</span></div>' +
+        '<div class="mv-tf-table-wrap" style="margin-top:8px"><table class="mv-tf-table"><thead><tr><th rowspan="2">Timeframe</th><th rowspan="2">Close</th><th colspan="3">Last completed bar</th><th colspan="3">Last 5 bars</th></tr><tr><th>Signal</th><th>Price</th><th>Volume vs avg</th><th>Signal</th><th>Price</th><th>Volume vs avg</th></tr></thead><tbody>' +
+        d.rows.map(function(r) { return r.bar ? '<tr><td><b>' + esc(r.tf.toUpperCase()) + '</b></td><td>' + n2(r.close) + '</td>' + cell(r.bar) + cell(r.swing) + '</tr>' : '<tr><td><b>' + esc(r.tf.toUpperCase()) + '</b></td><td colspan="7" style="color:#8a8474">' + esc(r.error) + '</td></tr>'; }).join('') + '</tbody></table></div>' +
+        commentsHtml(d.comments);
+      return h;
+    }
     function renderOb(d) {
       var c = d.contract, ce = d.side === 'CE';
       var col = d.active ? (ce ? '#1a7f4b' : '#c0392b') : (d.grade.indexOf('EXPENSIVE') === 0 ? '#b8651b' : '#8a8474');
@@ -31292,19 +31404,19 @@ HTML_PAGE = r"""<!DOCTYPE html>
       if (b) b.addEventListener('click', function() { paperOpen('USD'); });
     })();
     function runExtra(kind, btn) {
-      var out = document.getElementById({ quant: 'mvQuantOut', pred: 'mvPredOut', overall: 'mvOverallOut', algo: 'mvAlgoOut', sent: 'mvSentOut', flow: 'mvFlowOut', plan: 'mvPlanOut', bt: 'mvBtOut', sr: 'mvSrOut', rs: 'mvRsOut', mc: 'mvMcOut', vf: 'mvVfOut', se: 'mvSeOut', pa: 'mvPaOut', gp: 'mvGpOut', gs: 'mvGsOut', oc: 'mvOcOut', ev: 'mvEvOut', iv: 'mvIvOut', of: 'mvOfOut', mf: 'mvMfOut', gx: 'mvGxOut', ob: 'mvObOut', mp: 'mvMpOut', ar: 'mvArOut', sc: 'mvScOut', hf: 'mvHfOut', ps: 'mvPsOut' }[kind]);
+      var out = document.getElementById({ quant: 'mvQuantOut', pred: 'mvPredOut', overall: 'mvOverallOut', algo: 'mvAlgoOut', sent: 'mvSentOut', flow: 'mvFlowOut', plan: 'mvPlanOut', bt: 'mvBtOut', sr: 'mvSrOut', rs: 'mvRsOut', mc: 'mvMcOut', vf: 'mvVfOut', se: 'mvSeOut', pa: 'mvPaOut', gp: 'mvGpOut', gs: 'mvGsOut', oc: 'mvOcOut', ev: 'mvEvOut', iv: 'mvIvOut', of: 'mvOfOut', mf: 'mvMfOut', gx: 'mvGxOut', ob: 'mvObOut', vp: 'mvVpOut', mp: 'mvMpOut', ar: 'mvArOut', sc: 'mvScOut', hf: 'mvHfOut', ps: 'mvPsOut' }[kind]);
       if (!curTv) { out.innerHTML = '<div class="mv-unavail">Run Analyse first.</div>'; return; }
-      out.innerHTML = '<div class="mv-unavail">' + ({ quant: 'Running quant analysis…', pred: 'Building predictions…', overall: 'Combining all analyses…', algo: 'Identifying the active algorithm…', sent: 'Reading sentiment (ratings, news, volatility)…', flow: 'Analysing order flow…', plan: 'Building the trade plan from every analysis…', bt: 'Replaying the plan over historical candles…', sr: 'Mapping support and resistance…', rs: 'Comparing with benchmarks…', mc: 'Simulating 3,000 price paths…', vf: 'Fitting the volatility model…', se: 'Computing seasonality…', pa: 'Scanning candlestick and chart patterns…', gp: 'Analysing gaps…', gs: 'Simulating delta-hedged straddles…', oc: 'Reading the option chain (OI, IV, max pain)…', ev: 'Building the event calendar…', iv: 'Loading several expiries and building the IV surface…', of: 'Measuring OI build-up and unwinding…', mf: 'Building the volume profile, delta and futures OI flow…', gx: 'Computing dealer gamma exposure by strike…', ob: 'Running every model and ranking calls and puts…', mp: 'Scanning sessions for pump-and-dump footprints…', ar: 'Measuring basis, parity, basket gaps and market-making edge…', sc: 'Scanning 5m scalp setups and backtesting them…', hf: 'Measuring micro-structure on 1-minute bars…', ps: 'Sizing the position…' }[kind]) + ' (fetches 5 timeframes, can take ~20s)</div>';
+      out.innerHTML = '<div class="mv-unavail">' + ({ quant: 'Running quant analysis…', pred: 'Building predictions…', overall: 'Combining all analyses…', algo: 'Identifying the active algorithm…', sent: 'Reading sentiment (ratings, news, volatility)…', flow: 'Analysing order flow…', plan: 'Building the trade plan from every analysis…', bt: 'Replaying the plan over historical candles…', sr: 'Mapping support and resistance…', rs: 'Comparing with benchmarks…', mc: 'Simulating 3,000 price paths…', vf: 'Fitting the volatility model…', se: 'Computing seasonality…', pa: 'Scanning candlestick and chart patterns…', gp: 'Analysing gaps…', gs: 'Simulating delta-hedged straddles…', oc: 'Reading the option chain (OI, IV, max pain)…', ev: 'Building the event calendar…', iv: 'Loading several expiries and building the IV surface…', of: 'Measuring OI build-up and unwinding…', mf: 'Building the volume profile, delta and futures OI flow…', gx: 'Computing dealer gamma exposure by strike…', ob: 'Running every model and ranking calls and puts…', vp: 'Comparing price and volume on 5 timeframes…', mp: 'Scanning sessions for pump-and-dump footprints…', ar: 'Measuring basis, parity, basket gaps and market-making edge…', sc: 'Scanning 5m scalp setups and backtesting them…', hf: 'Measuring micro-structure on 1-minute bars…', ps: 'Sizing the position…' }[kind]) + ' (fetches 5 timeframes, can take ~20s)</div>';
       if (kind === 'ps' && !(parseFloat(document.getElementById('mvPsCap').value) > 0)) { out.innerHTML = '<div class="mv-unavail">Enter your trading capital first.</div>'; return; }
       btn.disabled = true;
-      fetch('/api/dashboard/' + ({ quant: 'quant', pred: 'predict', overall: 'overall', algo: 'algo', sent: 'sentiment', flow: 'orderflow', plan: 'tradeplan', bt: 'backtest', sr: 'srmap', rs: 'relstrength', mc: 'mcone', vf: 'volforecast', se: 'seasonality', pa: 'patterns', gp: 'gaps', gs: 'gammascalp', oc: 'optionchain', ev: 'events', iv: 'ivsurface', of: 'oiflow', mf: 'mprofile', gx: 'gex', ob: 'optbuy', mp: 'manipulation', ar: 'arbitrage', sc: 'scalping', hf: 'hft', ps: 'possize' }[kind]) + '?tv=' + encodeURIComponent(curTv) +
+      fetch('/api/dashboard/' + ({ quant: 'quant', pred: 'predict', overall: 'overall', algo: 'algo', sent: 'sentiment', flow: 'orderflow', plan: 'tradeplan', bt: 'backtest', sr: 'srmap', rs: 'relstrength', mc: 'mcone', vf: 'volforecast', se: 'seasonality', pa: 'patterns', gp: 'gaps', gs: 'gammascalp', oc: 'optionchain', ev: 'events', iv: 'ivsurface', of: 'oiflow', mf: 'mprofile', gx: 'gex', ob: 'optbuy', vp: 'volprice', mp: 'manipulation', ar: 'arbitrage', sc: 'scalping', hf: 'hft', ps: 'possize' }[kind]) + '?tv=' + encodeURIComponent(curTv) +
         (kind === 'ps' ? psQuery() : '') + ((kind === 'oc' || kind === 'gx') ? '&exp=' + encodeURIComponent(document.getElementById('mvOcExp').value) : '') +
         ((kind === 'gs' && document.getElementById('mvGsIv') && document.getElementById('mvGsIv').value) ? '&iv=' + encodeURIComponent(document.getElementById('mvGsIv').value) : '') +
         ((kind === 'mc' && curPlan && curPlan.side) ? '&side=' + curPlan.side + '&entry=' + curPlan.entry + '&sl=' + curPlan.sl + '&tp1=' + curPlan.tp1 + '&tp2=' + curPlan.tp2 : ''))
         .then(function(r) { return r.json(); }).then(function(d) {
           btn.disabled = false;
           if (!d || !d.success) { out.innerHTML = '<div class="mv-unavail">' + esc((d && d.error) || 'Failed') + '</div>'; return; }
-          out.innerHTML = ({ quant: renderQuant, pred: renderPred, algo: renderAlgo, sent: renderSent, flow: renderFlow, plan: renderPlan, bt: renderBt, sr: renderSr, rs: renderRs, mc: renderMc, vf: renderVf, se: renderSe, pa: renderPa, gp: renderGp, gs: renderGs, oc: renderOc, ev: renderEv, iv: renderIv, of: renderOf, mf: renderMf, gx: renderGx, ob: renderOb, mp: renderMp, ar: renderAr, sc: renderSc, hf: renderHf, ps: renderPs, overall: renderOverall }[kind])(d);
+          out.innerHTML = ({ quant: renderQuant, pred: renderPred, algo: renderAlgo, sent: renderSent, flow: renderFlow, plan: renderPlan, bt: renderBt, sr: renderSr, rs: renderRs, mc: renderMc, vf: renderVf, se: renderSe, pa: renderPa, gp: renderGp, gs: renderGs, oc: renderOc, ev: renderEv, iv: renderIv, of: renderOf, mf: renderMf, gx: renderGx, ob: renderOb, vp: renderVp, mp: renderMp, ar: renderAr, sc: renderSc, hf: renderHf, ps: renderPs, overall: renderOverall }[kind])(d);
         }).catch(function() { btn.disabled = false; out.innerHTML = '<div class="mv-unavail">Network error.</div>'; });
     }
     var qBtn = document.getElementById('mvQuantBtn'), pBtn = document.getElementById('mvPredBtn');
@@ -31319,7 +31431,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     if (fBtn) fBtn.addEventListener('click', function() { runExtra('flow', fBtn); });
     var plBtn = document.getElementById('mvPlanBtn'), pdfBtn = document.getElementById('mvPdfBtn');
     if (plBtn) plBtn.addEventListener('click', function() { runExtra('plan', plBtn); });
-    [['mvBtBtn', 'bt'], ['mvSrBtn', 'sr'], ['mvRsBtn', 'rs'], ['mvMcBtn', 'mc'], ['mvVfBtn', 'vf'], ['mvSeBtn', 'se'], ['mvPaBtn', 'pa'], ['mvGpBtn', 'gp'], ['mvGsBtn', 'gs'], ['mvOcBtn', 'oc'], ['mvEvBtn', 'ev'], ['mvIvBtn', 'iv'], ['mvOfBtn', 'of'], ['mvMfBtn', 'mf'], ['mvGxBtn', 'gx'], ['mvObBtn', 'ob'], ['mvMpBtn', 'mp'], ['mvArBtn', 'ar'], ['mvScBtn', 'sc'], ['mvHfBtn', 'hf'], ['mvPsBtn', 'ps']].forEach(function(x) {
+    [['mvBtBtn', 'bt'], ['mvSrBtn', 'sr'], ['mvRsBtn', 'rs'], ['mvMcBtn', 'mc'], ['mvVfBtn', 'vf'], ['mvSeBtn', 'se'], ['mvPaBtn', 'pa'], ['mvGpBtn', 'gp'], ['mvGsBtn', 'gs'], ['mvOcBtn', 'oc'], ['mvEvBtn', 'ev'], ['mvIvBtn', 'iv'], ['mvOfBtn', 'of'], ['mvMfBtn', 'mf'], ['mvGxBtn', 'gx'], ['mvObBtn', 'ob'], ['mvVpBtn', 'vp'], ['mvMpBtn', 'mp'], ['mvArBtn', 'ar'], ['mvScBtn', 'sc'], ['mvHfBtn', 'hf'], ['mvPsBtn', 'ps']].forEach(function(x) {
       var b = document.getElementById(x[0]);
       if (b) b.addEventListener('click', function() { runExtra(x[1], b); });
     });
