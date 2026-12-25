@@ -6370,6 +6370,185 @@ def dashboard_ofchart():
     r.update({'success': True, 'tvSymbol': tv})
     return jsonify(r)
 
+# --- Symbol tab: IVB - Initial Balance (first-hour range) chart + analysis: breakout state, extensions, history of past sessions, plans. ---
+def _ivb_ib(bars, secs=3600):
+    t0 = bars[0]['time']
+    ib = [c for c in bars if c['time'] < t0 + secs]
+    return ib, t0
+
+def _dash_ivb(tv):
+    dfn = _vf_dayfn(tv)
+    c5 = _dash_candles(tv, '5m') or []
+    c15 = _dash_candles(tv, '15m') or []
+    if len(c5) < 30 or len(c15) < 40:
+        return {'error': 'Not enough intraday candles for ' + tv}
+    sess5, _m5 = _vf_sessions(c5, dfn)
+    today = sess5[-1]['bars']
+    ib_b, t0 = _ivb_ib(today)
+    ib_done = today[-1]['time'] >= t0 + 3600 - 300
+    ibh = max(c['high'] for c in ib_b); ibl = min(c['low'] for c in ib_b)
+    R = ibh - ibl
+    if R <= 0:
+        return {'error': 'Initial balance range is zero for ' + tv}
+    mid = (ibh + ibl) / 2.0
+    last = today[-1]['close']
+    after = [c for c in today if c['time'] >= t0 + 3600]
+    up_t = next((c['time'] for c in after if c['high'] > ibh), None)
+    dn_t = next((c['time'] for c in after if c['low'] < ibl), None)
+    up_b = up_t is not None; dn_b = dn_t is not None
+    day_hi = max(c['high'] for c in today); day_lo = min(c['low'] for c in today)
+    ext_up = (day_hi - ibh) / R if up_b else 0.0
+    ext_dn = (ibl - day_lo) / R if dn_b else 0.0
+    prev_ib = None
+    if len(sess5) >= 2:
+        pb = sess5[-2]['bars']
+        if len(pb) >= 12:
+            pib, _t = _ivb_ib(pb)
+            prev_ib = {'h': max(c['high'] for c in pib), 'l': min(c['low'] for c in pib), 'date': datetime.utcfromtimestamp(pb[0]['time']).strftime('%d %b')}
+    # ---- history on 15m bars (about 10 sessions) ----
+    sess15, med15 = _vf_sessions(c15, dfn)
+    hist = []
+    for s_ in sess15[:-1]:
+        b = s_['bars']
+        if not s_['complete'] or len(b) < 6:
+            continue
+        ib, st0 = _ivb_ib(b)
+        rest = [c for c in b if c['time'] >= st0 + 3600]
+        if len(ib) < 3 or not rest:
+            continue
+        h_, l_ = max(c['high'] for c in ib), min(c['low'] for c in ib)
+        r_ = h_ - l_
+        if r_ <= 0:
+            continue
+        hh = max(c['high'] for c in rest); ll = min(c['low'] for c in rest)
+        ub, db = hh > h_, ll < l_
+        cl = b[-1]['close']
+        hist.append({'date': datetime.utcfromtimestamp(b[0]['time']).strftime('%d %b'), 'ibPct': round(r_ / ((h_ + l_) / 2) * 100, 2), 'r': r_,
+                     'outcome': 'BOTH SIDES' if (ub and db) else ('UP ONLY' if ub else ('DOWN ONLY' if db else 'INSIDE')),
+                     'extUp': round((hh - h_) / r_, 2) if ub else 0.0, 'extDn': round((l_ - ll) / r_, 2) if db else 0.0,
+                     'close': 'above IB' if cl > h_ else ('below IB' if cl < l_ else 'inside IB'), 'dayRangeX': round((hh - ll if False else max(h_, hh) - min(l_, ll)) / r_, 2)})
+    n = len(hist)
+    cnt = lambda k: sum(1 for h_ in hist if h_['outcome'] == k)
+    avg_r_pct = (sum(h_['ibPct'] for h_ in hist) / n) if n else None
+    ib_pct = R / mid * 100
+    size = 'NORMAL'
+    if avg_r_pct:
+        rel = ib_pct / avg_r_pct
+        size = 'NARROW' if rel < 0.75 else ('WIDE' if rel > 1.3 else 'NORMAL')
+    else:
+        rel = None
+    up_n = [h_ for h_ in hist if h_['outcome'] in ('UP ONLY', 'BOTH SIDES')]
+    dn_n = [h_ for h_ in hist if h_['outcome'] in ('DOWN ONLY', 'BOTH SIDES')]
+    p_up = round(len(up_n) / n * 100) if n else None
+    p_dn = round(len(dn_n) / n * 100) if n else None
+    p_both = round(cnt('BOTH SIDES') / n * 100) if n else None
+    p_none = round(cnt('INSIDE') / n * 100) if n else None
+    up_1r = round(sum(1 for h_ in up_n if h_['extUp'] >= 1.0) / len(up_n) * 100) if up_n else None
+    dn_1r = round(sum(1 for h_ in dn_n if h_['extDn'] >= 1.0) / len(dn_n) * 100) if dn_n else None
+    a15 = (_bt_atr_series(c15)[-1] or last * 0.002)
+    # ---- state ----
+    loc = 'ABOVE' if last > ibh else ('BELOW' if last < ibl else 'INSIDE')
+    if not ib_done:
+        state = 'IB FORMING'
+    elif up_b and dn_b:
+        state = 'BROKE BOTH SIDES (rotational / neutral day)'
+    elif up_b:
+        state = 'BROKE UP' + (' - holding above' if loc == 'ABOVE' else ' - back inside the IB')
+    elif dn_b:
+        state = 'BROKE DOWN' + (' - holding below' if loc == 'BELOW' else ' - back inside the IB')
+    else:
+        state = 'INSIDE THE IB (no breakout yet)'
+    score = 0.0
+    if ib_done:
+        if up_b and not dn_b:
+            score = 0.6 if loc == 'ABOVE' else 0.15
+        elif dn_b and not up_b:
+            score = -0.6 if loc == 'BELOW' else -0.15
+        elif not up_b and not dn_b:
+            score = max(-0.3, min(0.3, (last - mid) / (R / 2.0) * 0.3))
+        score += max(-0.2, min(0.2, ext_up * 0.1 - ext_dn * 0.1))
+    score = max(-1.0, min(1.0, score))
+    bias = 'BULLISH' if score >= 0.25 else ('BEARISH' if score <= -0.25 else 'NEUTRAL')
+    # ---- plans ----
+    plans = []
+    r2 = lambda v: round(v, 2)
+    buf = 0.1 * a15
+    mp = _vf_mkplan
+    act_long = ib_done and up_b and not dn_b and loc == 'ABOVE' and (last - ibh) <= 1.0 * R
+    act_short = ib_done and dn_b and not up_b and loc == 'BELOW' and (ibl - last) <= 1.0 * R
+    if ib_done and not (up_b and dn_b):
+        if act_long:
+            plans.append(mp(1, 'IB breakout continuation', last, max(mid, ibh - 0.5 * R), ibh + 1.0 * R if last < ibh + 0.8 * R else last + R, ibh + 2.0 * R if last < ibh + 1.5 * R else last + 2 * R, True, 'MARKET near %.2f (or pullback to the IB high %.2f)' % (last, ibh), 'Stay long while price holds above the IB high; a 5m close back inside the IB cancels it.', a15))
+        elif not dn_b:
+            plans.append(mp(1, 'IB breakout up', ibh + buf, mid, ibh + 1.0 * R, ibh + 2.0 * R, False, 'BUY STOP above the IB high %.2f' % ibh, 'Needs a 5m close above %.2f, ideally with rising volume; stop at the IB midpoint %.2f.' % (ibh, mid), a15))
+        if act_short:
+            plans.append(mp(-1, 'IB breakdown continuation', last, min(mid, ibl + 0.5 * R), ibl - 1.0 * R if last > ibl - 0.8 * R else last - R, ibl - 2.0 * R if last > ibl - 1.5 * R else last - 2 * R, True, 'MARKET near %.2f (or pullback to the IB low %.2f)' % (last, ibl), 'Stay short while price holds below the IB low; a 5m close back inside the IB cancels it.', a15))
+        elif not up_b:
+            plans.append(mp(-1, 'IB breakdown', ibl - buf, mid, ibl - 1.0 * R, ibl - 2.0 * R, False, 'SELL STOP below the IB low %.2f' % ibl, 'Needs a 5m close below %.2f, ideally with rising volume; stop at the IB midpoint %.2f.' % (ibl, mid), a15))
+    # ---- commentary ----
+    C = []
+    ses_date = datetime.utcfromtimestamp(today[0]['time']).strftime('%d %b %Y')
+    C.append({'title': 'Verdict', 'text': '%s - %s (IVB score %+.2f). Session %s: IB %.2f-%.2f (range %.2f = %.2f%% of price, %s%s). Price %.2f is %s the IB%s.' % (
+        bias, state, score, ses_date, ibl, ibh, R, ib_pct, size, (', %.2fx the recent average' % rel) if rel else '', last, loc.lower(), (' (a first-hour range is still being built - levels may widen)' if not ib_done else ''))})
+    C.append({'title': 'What the Initial Balance is', 'text': 'The IB is the high-low range of the first hour of the session (here %s to %s). It is where the market first advertises value: most days stay inside or near it, and a decisive break out of it - especially with volume - often sets the direction for the session. Extensions at 0.5x, 1x, 1.5x and 2x the IB range beyond each edge are the usual targets.%s' % (
+        datetime.utcfromtimestamp(t0).strftime('%H:%M'), datetime.utcfromtimestamp(t0 + 3600).strftime('%H:%M'),
+        '' if tv.startswith(('NSE:', 'BSE:')) else ' This symbol trades around the clock, so the "session" is the UTC day and the IB is its first hour (00:00-01:00 UTC); it is a weaker anchor than for an exchange open.')})
+    if rel is not None:
+        if size == 'NARROW':
+            sz = 'A narrow IB (%.2fx average) means compression: the day often expands, so breakouts are worth watching, but false breaks are common in the first attempt - wait for a 5m close beyond the edge.' % rel
+        elif size == 'WIDE':
+            sz = 'A wide IB (%.2fx average) means much of the normal day range was used in the first hour; breakouts tend to travel less far and the edges are better respected - fading edges or waiting for a retest is usually safer than chasing.' % rel
+        else:
+            sz = 'The IB is of normal size (%.2fx average), so it carries no special expansion or exhaustion signal on its own.' % rel
+        C.append({'title': 'IB size', 'text': sz})
+    if ib_done:
+        st_txt = 'First break: %s%s. ' % (('UP at %s' % datetime.utcfromtimestamp(up_t).strftime('%H:%M')) if (up_b and (not dn_b or up_t < dn_t)) else (('DOWN at %s' % datetime.utcfromtimestamp(dn_t).strftime('%H:%M')) if dn_b else 'none yet'), (' (then the other side also broke at %s)' % datetime.utcfromtimestamp(max(up_t, dn_t)).strftime('%H:%M')) if (up_b and dn_b) else '')
+        st_txt += 'The session has reached %.2fx the IB range above the high and %.2fx below the low (day range = %.2fx the IB). ' % (ext_up, ext_dn, (day_hi - day_lo) / R)
+        if up_b and dn_b:
+            st_txt += 'Both edges were taken out, which marks a rotational / neutral day: no clean trend, so IB breakout trades have been unreliable today.'
+        elif up_b and loc == 'ABOVE':
+            st_txt += 'Price is accepted above the IB high - a bullish sign while it stays above %.2f.' % ibh
+        elif dn_b and loc == 'BELOW':
+            st_txt += 'Price is accepted below the IB low - a bearish sign while it stays below %.2f.' % ibl
+        elif up_b or dn_b:
+            st_txt += 'The breakout failed and price is back inside the IB - a failed break often reverses to the opposite edge.'
+        else:
+            st_txt += 'Price is still rotating inside the IB.'
+        C.append({'title': 'Today so far', 'text': st_txt})
+    if n:
+        C.append({'title': 'History (last %d sessions)' % n, 'text': 'Using the first-hour range of each earlier session (15m bars): the day broke the IB high in %s%% of sessions and the low in %s%%; both sides in %s%%; stayed inside in %s%%. When the high broke, price reached 1x the IB range beyond it in %s%% of those cases; when the low broke, %s%%. Sample is small (about %d sessions of available intraday data) - treat as a tendency, not a probability.' % (
+            p_up, p_dn, p_both, p_none, up_1r if up_1r is not None else 'n/a', dn_1r if dn_1r is not None else 'n/a', n)})
+    lv = [('IB high', ibh), ('IB midpoint', mid), ('IB low', ibl)] + [('+%sx ext' % m, ibh + m * R) for m in (0.5, 1, 1.5, 2)] + [('-%sx ext' % m, ibl - m * R) for m in (0.5, 1, 1.5, 2)]
+    C.append({'title': 'Key levels', 'text': '; '.join('%s %.2f' % (a_, b_) for a_, b_ in lv) + '.'})
+    if plans:
+        C.append({'title': 'Trade plans', 'text': 'Breakout plans are conditional on a 5m close beyond the IB edge; stops sit at the IB midpoint (or half the IB range inside the edge for a continuation), TP1 = 1x and TP2 = 2x the IB range extension. The opposite breakout is a separate plan - only one should trigger.'})
+    elif ib_done:
+        C.append({'title': 'Trade plans', 'text': 'No IB breakout plan: both IB edges were already taken out today, so the breakout edge is gone. Wait for tomorrow\'s first hour or trade other setups.'})
+    C.append({'title': 'Caveat', 'text': 'IB statistics come from the intraday history available (about 300 bars per timeframe), so only recent sessions are counted. Timeframes: today uses 5m bars, history uses 15m bars. Educational model, not financial advice.'})
+    sess_bars = [{'t': c['time'], 'o': c['open'], 'h': c['high'], 'l': c['low'], 'c': c['close']} for c in today]
+    return {'tz': 'IST' if tv.startswith(('NSE:', 'BSE:')) else 'UTC', 'date': ses_date, 'bars': sess_bars, 'ibStart': t0, 'ibEnd': t0 + 3600, 'ibDone': ib_done,
+            'ib': {'h': r2(ibh), 'l': r2(ibl), 'mid': r2(mid), 'range': r2(R), 'pct': round(ib_pct, 2), 'size': size, 'rel': round(rel, 2) if rel else None},
+            'ext': [0.5, 1.0, 1.5, 2.0], 'prevIb': prev_ib, 'last': r2(last), 'loc': loc, 'state': state, 'bias': bias, 'score': round(score, 2),
+            'upBreak': up_b, 'dnBreak': dn_b, 'extUp': round(ext_up, 2), 'extDn': round(ext_dn, 2), 'dayRangeX': round((day_hi - day_lo) / R, 2),
+            'hist': hist[-10:], 'stats': {'n': n, 'pUp': p_up, 'pDn': p_dn, 'pBoth': p_both, 'pInside': p_none, 'up1r': up_1r, 'dn1r': dn_1r, 'avgIbPct': round(avg_r_pct, 2) if avg_r_pct else None},
+            'plans': plans, 'comments': C}
+
+@app.route('/api/dashboard/ivb', methods=['GET'])
+@login_required
+def dashboard_ivb():
+    import re as _re
+    tv = (request.args.get('tv') or '').strip().upper()
+    if not _re.fullmatch(_DASH_TV_SYM_RE, tv):
+        return jsonify({'success': False, 'error': 'Run Analyse first'}), 400
+    try:
+        r = _dash_ivb(tv)
+    except Exception as e:
+        return jsonify({'success': False, 'error': 'IVB analysis failed: ' + str(e)[:200]}), 500
+    if r.get('error'):
+        return jsonify({'success': False, 'error': r['error']}), 502
+    r.update({'success': True, 'tvSymbol': tv})
+    return jsonify(r)
+
 # --- Symbol tab: Trade plan — fuses Overall (timeframes+DSSE+quant+predictive), Identify
 # algorithm, Sentiment and Order flow into one actionable plan (deterministic, no Claude). ---
 def _dash_tradeplan(tv, overall=None, algo=None, sent=None, flow=None):
@@ -30738,6 +30917,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <span style="display:inline-flex;gap:4px;align-items:center"><button class="mv-analyse-btn" id="mvGxBtn" type="button">GEX (gamma exposure)</button></span>
             <button class="mv-analyse-btn" id="mvObBtn" type="button">Options buying</button>
             <button class="mv-analyse-btn" id="mvVpBtn" type="button">Volume-Price</button>
+            <button class="mv-analyse-btn" id="mvIvbBtn" type="button" title="Initial Balance (first-hour range) chart and analysis">IVB</button>
             <span style="display:inline-flex;gap:4px;align-items:center"><button class="mv-analyse-btn" id="mvOfcBtn" type="button">Orderflow chart</button>
               <select id="mvOfcTf" title="Chart timeframe" style="padding:6px 8px;border:1px solid #e6e1d6;border-radius:8px;font-size:12px"><option value="5m">5m</option><option value="15m">15m</option><option value="30m">30m</option><option value="1h">1h</option><option value="1d">1d</option></select></span>
             <button class="mv-analyse-btn" id="mvMmBtn" type="button">Multi Model</button>
@@ -30778,6 +30958,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <div id="mvGxOut" style="margin-top:12px"></div>
           <div id="mvObOut" style="margin-top:12px"></div>
           <div id="mvVpOut" style="margin-top:12px"></div>
+          <div id="mvIvbOut" style="margin-top:12px"></div>
           <div id="mvOfcOut" style="margin-top:12px"></div>
           <div id="mvMmOut" style="margin-top:12px"></div>
           <div id="mvMm5Out" style="margin-top:12px"></div>
@@ -31028,7 +31209,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       body.innerHTML = '<div class="mv-unavail">Analysing…</div>';
       if (free) {
         curTv = null; curPlan = null;
-        ['mvSymbolActions', 'mvQuantOut', 'mvPredOut', 'mvOverallOut', 'mvAlgoOut', 'mvSentOut', 'mvFlowOut', 'mvPlanOut', 'mvBtOut', 'mvSrOut', 'mvRsOut', 'mvMcOut', 'mvVfOut', 'mvSeOut', 'mvPaOut', 'mvGpOut', 'mvGsOut', 'mvOcOut', 'mvEvOut', 'mvIvOut', 'mvOfOut', 'mvMfOut', 'mvGxOut', 'mvObOut', 'mvVpOut', 'mvMmOut', 'mvOfcOut', 'mvMpOut', 'mvArOut', 'mvScOut', 'mvHfOut', 'mvPsOut', 'mvPdfMsg'].forEach(function(id) { var e = document.getElementById(id); if (e) { e.style.display = id === 'mvSymbolActions' ? 'none' : ''; if (id !== 'mvSymbolActions') e.innerHTML = ''; } });
+        ['mvSymbolActions', 'mvQuantOut', 'mvPredOut', 'mvOverallOut', 'mvAlgoOut', 'mvSentOut', 'mvFlowOut', 'mvPlanOut', 'mvBtOut', 'mvSrOut', 'mvRsOut', 'mvMcOut', 'mvVfOut', 'mvSeOut', 'mvPaOut', 'mvGpOut', 'mvGsOut', 'mvOcOut', 'mvEvOut', 'mvIvOut', 'mvOfOut', 'mvMfOut', 'mvGxOut', 'mvObOut', 'mvVpOut', 'mvMmOut', 'mvOfcOut', 'mvIvbOut', 'mvMpOut', 'mvArOut', 'mvScOut', 'mvHfOut', 'mvPsOut', 'mvPdfMsg'].forEach(function(id) { var e = document.getElementById(id); if (e) { e.style.display = id === 'mvSymbolActions' ? 'none' : ''; if (id !== 'mvSymbolActions') e.innerHTML = ''; } });
       }
       resultCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       if (btn) btn.disabled = true;
@@ -31887,6 +32068,47 @@ HTML_PAGE = r"""<!DOCTYPE html>
         s + '<div style="font-size:11.5px;color:#5b5648;margin-top:6px">' + chip('#e08a1e', 'POC (most-traded price)') + chip('#3b6fc4', 'VAH / VAL (70% value area, shaded)') + chip('#8e44ad', 'VWAP') + chip('#1a7f4b', 'HVN (high-volume node)') + chip('#c0392b', 'LVN (low-volume node)') + '</div>' +
         '<div style="font-size:11.5px;color:#8a8474;margin-top:4px">The profile on the right is the volume traded at each price over the plotted bars. Price tends to stall at HVNs and move quickly through LVNs. Delta and CVD are estimated from each candle\'s close position within its range × volume (no bid/ask data), so they approximate aggressive buying and selling.</div>';
     }
+    function renderIvb(d) {
+      var B = d.bars, n = B.length, I = d.ib;
+      var W = 920, H = 400, ml = 8, mr = 112, top = 10, ph = 350;
+      var cw = W - ml - mr, bw = cw / Math.max(n, 20), px = function(i) { return ml + (i + 0.5) * bw; };
+      var lo = Infinity, hi = -Infinity;
+      B.forEach(function(b) { if (b.l < lo) lo = b.l; if (b.h > hi) hi = b.h; });
+      var R = I.range, ext = d.ext;
+      lo = Math.min(lo, I.l - 1.0 * R); hi = Math.max(hi, I.h + 1.0 * R);
+      var pad = (hi - lo) * 0.03; lo -= pad; hi += pad;
+      var py = function(p) { return top + (hi - p) / (hi - lo) * ph; };
+      var f = function(x) { return Number(x).toFixed(Math.abs(x) >= 100 ? 2 : 4); };
+      var nIb = 0; B.forEach(function(b, i) { if (b.t < d.ibEnd) nIb = i + 1; });
+      var s = '<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;height:auto;background:#fff;border:1px solid #e6e1d6;border-radius:8px;font-family:inherit">';
+      for (var g = 0; g <= 5; g++) { var gp = lo + (hi - lo) * g / 5; s += '<line x1="' + ml + '" x2="' + (ml + cw) + '" y1="' + py(gp) + '" y2="' + py(gp) + '" stroke="#f0ece2"/>'; }
+      // IB box
+      s += '<rect x="' + ml + '" y="' + py(I.h) + '" width="' + (nIb * bw) + '" height="' + (py(I.l) - py(I.h)) + '" fill="#e08a1e" opacity="0.13"/>' +
+        '<line x1="' + (ml + nIb * bw) + '" x2="' + (ml + nIb * bw) + '" y1="' + top + '" y2="' + (top + ph) + '" stroke="#e08a1e" stroke-dasharray="2 3"/><text x="' + (ml + nIb * bw + 3) + '" y="' + (top + 10) + '" font-size="10" fill="#b8651b">IB ' + (d.ibDone ? 'end' : 'forming') + '</text>';
+      var ln = function(p, col, dash, lbl, w) { if (p < lo || p > hi) return ''; return '<line x1="' + ml + '" x2="' + (ml + cw) + '" y1="' + py(p) + '" y2="' + py(p) + '" stroke="' + col + '" stroke-width="' + (w || 1) + '"' + (dash ? ' stroke-dasharray="' + dash + '"' : '') + '/><text x="' + (ml + cw + 4) + '" y="' + (py(p) + 3) + '" font-size="10" font-weight="600" fill="' + col + '">' + lbl + '</text>'; };
+      ext.forEach(function(m) { s += ln(I.h + m * R, '#1a7f4b', '3 4', '+' + m + 'x ' + f(I.h + m * R)) + ln(I.l - m * R, '#c0392b', '3 4', '−' + m + 'x ' + f(I.l - m * R)); });
+      if (d.prevIb && Math.abs(d.prevIb.h - I.h) > 0.2 * R && Math.abs(d.prevIb.h - I.l) > 0.2 * R) { s += ln(d.prevIb.h, '#a39e8e', '1 3', 'prev IBH ' + f(d.prevIb.h)) + ((Math.abs(d.prevIb.l - I.l) > 0.2 * R && Math.abs(d.prevIb.l - I.h) > 0.2 * R) ? ln(d.prevIb.l, '#a39e8e', '1 3', 'prev IBL ' + f(d.prevIb.l)) : ''); }
+      s += ln(I.mid, '#8a8474', '5 4', 'IB mid ' + f(I.mid)) + ln(I.h, '#e08a1e', '', 'IBH ' + f(I.h), 1.8) + ln(I.l, '#e08a1e', '', 'IBL ' + f(I.l), 1.8);
+      B.forEach(function(b, i) {
+        var up = b.c >= b.o, col = up ? '#1a7f4b' : '#c0392b', x = px(i), yo = py(b.o), yc = py(b.c);
+        s += '<line x1="' + x + '" x2="' + x + '" y1="' + py(b.h) + '" y2="' + py(b.l) + '" stroke="' + col + '"/><rect x="' + (x - bw * 0.35) + '" y="' + Math.min(yo, yc) + '" width="' + (bw * 0.7) + '" height="' + Math.max(1, Math.abs(yc - yo)) + '" fill="' + col + '"/>';
+      });
+      s += '<line x1="' + ml + '" x2="' + (ml + cw) + '" y1="' + py(d.last) + '" y2="' + py(d.last) + '" stroke="#1d1b16" stroke-width="0.8" stroke-dasharray="1 2"/>' +
+        '<text x="' + (ml + cw + 4) + '" y="' + (py(d.last) + 12) + '" font-size="10" font-weight="700" fill="#1d1b16">LAST ' + f(d.last) + '</text>';
+      var ty = top + ph + 16, fmt = function(t) { var q = new Date(t * 1000), p2 = function(x) { return (x < 10 ? '0' : '') + x; }; return p2(q.getUTCHours()) + ':' + p2(q.getUTCMinutes()); };
+      for (var k = 0; k < 6; k++) { var ii = Math.min(n - 1, Math.round((n - 1) * k / 5)); s += '<text x="' + px(ii) + '" y="' + ty + '" font-size="10" fill="#8a8474" text-anchor="middle">' + fmt(B[ii].t) + '</text>'; }
+      s += '</svg>';
+      var bc = d.bias === 'BULLISH' ? '#1a7f4b' : (d.bias === 'BEARISH' ? '#c0392b' : '#8a8474');
+      var st = d.stats, h = '<div class="mv-lbl" style="margin-bottom:6px">IVB — INITIAL BALANCE — ' + esc(d.tvSymbol) + ' <span style="color:#8a8474;font-weight:400">(' + esc(d.date) + ', 5m bars, times ' + d.tz + ')</span></div>' +
+        '<div style="font-size:20px;font-weight:700;color:' + bc + '">' + esc(d.bias) + ' <span style="font-size:12px;font-weight:400;color:#5b5648">· ' + esc(d.state) + ' · score ' + (d.score >= 0 ? '+' : '') + d.score + '</span></div>' + s +
+        '<div class="mv-sum-row" style="margin:10px 0;grid-template-columns:repeat(auto-fit,minmax(100px,1fr))">' + sbox('IB HIGH', n2(I.h)) + sbox('IB LOW', n2(I.l)) + sbox('IB MID', n2(I.mid)) + sbox('IB RANGE', n2(I.range) + ' <span style="font-size:10px;color:#8a8474">' + I.pct + '%</span>') +
+        sbox('IB SIZE', esc(I.size) + (I.rel ? ' <span style="font-size:10px;color:#8a8474">' + I.rel + '×</span>' : '')) + sbox('PRICE', n2(d.last) + ' <span style="font-size:10px;color:#8a8474">' + esc(d.loc.toLowerCase()) + '</span>', d.loc === 'ABOVE' ? 'buy' : (d.loc === 'BELOW' ? 'short' : '')) +
+        sbox('EXT ABOVE', n2(d.extUp, 2) + '×', d.extUp > 0 ? 'buy' : '') + sbox('EXT BELOW', n2(d.extDn, 2) + '×', d.extDn > 0 ? 'short' : '') + sbox('DAY RANGE', n2(d.dayRangeX, 2) + '× IB') + '</div>';
+      if (d.hist && d.hist.length) h += '<div class="mv-lbl" style="margin:10px 0 3px">EARLIER SESSIONS (15m bars) — IB broke high ' + st.pUp + '% · low ' + st.pDn + '% · both ' + st.pBoth + '% · inside ' + st.pInside + '% (n=' + st.n + ')</div><div class="mv-tf-table-wrap"><table class="mv-tf-table"><thead><tr><th>Date</th><th>IB % of price</th><th>Outcome</th><th>Ext above</th><th>Ext below</th><th>Day range</th><th>Close</th></tr></thead><tbody>' +
+        d.hist.slice().reverse().map(function(x) { return '<tr><td>' + esc(x.date) + '</td><td>' + x.ibPct + '%</td><td class="' + (x.outcome === 'UP ONLY' ? 'mv-bias-bull' : (x.outcome === 'DOWN ONLY' ? 'mv-bias-bear' : '')) + '"><b>' + esc(x.outcome) + '</b></td><td>' + (x.extUp ? x.extUp + '×' : '—') + '</td><td>' + (x.extDn ? x.extDn + '×' : '—') + '</td><td>' + x.dayRangeX + '× IB</td><td>' + esc(x.close) + '</td></tr>'; }).join('') + '</tbody></table></div>';
+      if (d.plans && d.plans.length) h += '<div class="mv-lbl" style="margin:12px 0 2px">IB TRADE PLANS</div>' + planCards(d.plans);
+      return h + '<div style="margin-top:10px">' + commentsHtml(d.comments) + '</div>';
+    }
     function renderVp(d) {
       var colr = function(s) { return s === 'LONG BUILDUP' ? 'mv-bias-bull' : (s === 'SHORT BUILDUP' ? 'mv-bias-bear' : ''); };
       var sty = function(s) { return s === 'SHORT COVERING' ? 'color:#1a7f4b' : (s === 'LONG UNWINDING' ? 'color:#c0392b' : ''); };
@@ -32100,12 +32322,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
       if (b) b.addEventListener('click', function() { m5Open('USD'); });
     })();
     function runExtra(kind, btn) {
-      var out = document.getElementById({ quant: 'mvQuantOut', pred: 'mvPredOut', overall: 'mvOverallOut', algo: 'mvAlgoOut', sent: 'mvSentOut', flow: 'mvFlowOut', plan: 'mvPlanOut', bt: 'mvBtOut', sr: 'mvSrOut', rs: 'mvRsOut', mc: 'mvMcOut', vf: 'mvVfOut', se: 'mvSeOut', pa: 'mvPaOut', gp: 'mvGpOut', gs: 'mvGsOut', oc: 'mvOcOut', ev: 'mvEvOut', iv: 'mvIvOut', of: 'mvOfOut', mf: 'mvMfOut', gx: 'mvGxOut', ob: 'mvObOut', vp: 'mvVpOut', ofc: 'mvOfcOut', mm: 'mvMmOut', mp: 'mvMpOut', ar: 'mvArOut', sc: 'mvScOut', hf: 'mvHfOut', ps: 'mvPsOut' }[kind]);
+      var out = document.getElementById({ quant: 'mvQuantOut', pred: 'mvPredOut', overall: 'mvOverallOut', algo: 'mvAlgoOut', sent: 'mvSentOut', flow: 'mvFlowOut', plan: 'mvPlanOut', bt: 'mvBtOut', sr: 'mvSrOut', rs: 'mvRsOut', mc: 'mvMcOut', vf: 'mvVfOut', se: 'mvSeOut', pa: 'mvPaOut', gp: 'mvGpOut', gs: 'mvGsOut', oc: 'mvOcOut', ev: 'mvEvOut', iv: 'mvIvOut', of: 'mvOfOut', mf: 'mvMfOut', gx: 'mvGxOut', ob: 'mvObOut', vp: 'mvVpOut', ivb: 'mvIvbOut', ofc: 'mvOfcOut', mm: 'mvMmOut', mp: 'mvMpOut', ar: 'mvArOut', sc: 'mvScOut', hf: 'mvHfOut', ps: 'mvPsOut' }[kind]);
       if (!curTv) { out.innerHTML = '<div class="mv-unavail">Run Analyse first.</div>'; return; }
-      out.innerHTML = '<div class="mv-unavail">' + ({ quant: 'Running quant analysis…', pred: 'Building predictions…', overall: 'Combining all analyses…', algo: 'Identifying the active algorithm…', sent: 'Reading sentiment (ratings, news, volatility)…', flow: 'Analysing order flow…', plan: 'Building the trade plan from every analysis…', bt: 'Replaying the plan over historical candles…', sr: 'Mapping support and resistance…', rs: 'Comparing with benchmarks…', mc: 'Simulating 3,000 price paths…', vf: 'Fitting the volatility model…', se: 'Computing seasonality…', pa: 'Scanning candlestick and chart patterns…', gp: 'Analysing gaps…', gs: 'Simulating delta-hedged straddles…', oc: 'Reading the option chain (OI, IV, max pain)…', ev: 'Building the event calendar…', iv: 'Loading several expiries and building the IV surface…', of: 'Measuring OI build-up and unwinding…', mf: 'Building the volume profile, delta and futures OI flow…', gx: 'Computing dealer gamma exposure by strike…', ob: 'Running every model and ranking calls and puts…', vp: 'Comparing price and volume on 5 timeframes…', ofc: 'Drawing the order-flow chart…', mm: 'Running every model on every timeframe…', mp: 'Scanning sessions for pump-and-dump footprints…', ar: 'Measuring basis, parity, basket gaps and market-making edge…', sc: 'Scanning 5m scalp setups and backtesting them…', hf: 'Measuring micro-structure on 1-minute bars…', ps: 'Sizing the position…' }[kind]) + ' (fetches 5 timeframes, can take ~20s)</div>';
+      out.innerHTML = '<div class="mv-unavail">' + ({ quant: 'Running quant analysis…', pred: 'Building predictions…', overall: 'Combining all analyses…', algo: 'Identifying the active algorithm…', sent: 'Reading sentiment (ratings, news, volatility)…', flow: 'Analysing order flow…', plan: 'Building the trade plan from every analysis…', bt: 'Replaying the plan over historical candles…', sr: 'Mapping support and resistance…', rs: 'Comparing with benchmarks…', mc: 'Simulating 3,000 price paths…', vf: 'Fitting the volatility model…', se: 'Computing seasonality…', pa: 'Scanning candlestick and chart patterns…', gp: 'Analysing gaps…', gs: 'Simulating delta-hedged straddles…', oc: 'Reading the option chain (OI, IV, max pain)…', ev: 'Building the event calendar…', iv: 'Loading several expiries and building the IV surface…', of: 'Measuring OI build-up and unwinding…', mf: 'Building the volume profile, delta and futures OI flow…', gx: 'Computing dealer gamma exposure by strike…', ob: 'Running every model and ranking calls and puts…', vp: 'Comparing price and volume on 5 timeframes…', ivb: 'Measuring the first-hour range and its breakouts…', ofc: 'Drawing the order-flow chart…', mm: 'Running every model on every timeframe…', mp: 'Scanning sessions for pump-and-dump footprints…', ar: 'Measuring basis, parity, basket gaps and market-making edge…', sc: 'Scanning 5m scalp setups and backtesting them…', hf: 'Measuring micro-structure on 1-minute bars…', ps: 'Sizing the position…' }[kind]) + ' (fetches 5 timeframes, can take ~20s)</div>';
       if (kind === 'ps' && !(parseFloat(document.getElementById('mvPsCap').value) > 0)) { out.innerHTML = '<div class="mv-unavail">Enter your trading capital first.</div>'; return; }
       btn.disabled = true;
-      fetch('/api/dashboard/' + ({ quant: 'quant', pred: 'predict', overall: 'overall', algo: 'algo', sent: 'sentiment', flow: 'orderflow', plan: 'tradeplan', bt: 'backtest', sr: 'srmap', rs: 'relstrength', mc: 'mcone', vf: 'volforecast', se: 'seasonality', pa: 'patterns', gp: 'gaps', gs: 'gammascalp', oc: 'optionchain', ev: 'events', iv: 'ivsurface', of: 'oiflow', mf: 'mprofile', gx: 'gex', ob: 'optbuy', vp: 'volprice', ofc: 'ofchart', mm: 'multimodel', mp: 'manipulation', ar: 'arbitrage', sc: 'scalping', hf: 'hft', ps: 'possize' }[kind]) + '?tv=' + encodeURIComponent(curTv) +
+      fetch('/api/dashboard/' + ({ quant: 'quant', pred: 'predict', overall: 'overall', algo: 'algo', sent: 'sentiment', flow: 'orderflow', plan: 'tradeplan', bt: 'backtest', sr: 'srmap', rs: 'relstrength', mc: 'mcone', vf: 'volforecast', se: 'seasonality', pa: 'patterns', gp: 'gaps', gs: 'gammascalp', oc: 'optionchain', ev: 'events', iv: 'ivsurface', of: 'oiflow', mf: 'mprofile', gx: 'gex', ob: 'optbuy', vp: 'volprice', ivb: 'ivb', ofc: 'ofchart', mm: 'multimodel', mp: 'manipulation', ar: 'arbitrage', sc: 'scalping', hf: 'hft', ps: 'possize' }[kind]) + '?tv=' + encodeURIComponent(curTv) +
         (kind === 'ps' ? psQuery() : '') + ((kind === 'oc' || kind === 'gx') ? '&exp=' + encodeURIComponent(document.getElementById('mvOcExp').value) : '') +
         (kind === 'ofc' ? '&tf=' + encodeURIComponent(document.getElementById('mvOfcTf').value) : '') +
         ((kind === 'gs' && document.getElementById('mvGsIv') && document.getElementById('mvGsIv').value) ? '&iv=' + encodeURIComponent(document.getElementById('mvGsIv').value) : '') +
@@ -32113,7 +32335,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         .then(function(r) { return r.json(); }).then(function(d) {
           btn.disabled = false;
           if (!d || !d.success) { out.innerHTML = '<div class="mv-unavail">' + esc((d && d.error) || 'Failed') + '</div>'; return; }
-          out.innerHTML = ({ quant: renderQuant, pred: renderPred, algo: renderAlgo, sent: renderSent, flow: renderFlow, plan: renderPlan, bt: renderBt, sr: renderSr, rs: renderRs, mc: renderMc, vf: renderVf, se: renderSe, pa: renderPa, gp: renderGp, gs: renderGs, oc: renderOc, ev: renderEv, iv: renderIv, of: renderOf, mf: renderMf, gx: renderGx, ob: renderOb, vp: renderVp, ofc: renderOfc, mm: renderMm, mp: renderMp, ar: renderAr, sc: renderSc, hf: renderHf, ps: renderPs, overall: renderOverall }[kind])(d);
+          out.innerHTML = ({ quant: renderQuant, pred: renderPred, algo: renderAlgo, sent: renderSent, flow: renderFlow, plan: renderPlan, bt: renderBt, sr: renderSr, rs: renderRs, mc: renderMc, vf: renderVf, se: renderSe, pa: renderPa, gp: renderGp, gs: renderGs, oc: renderOc, ev: renderEv, iv: renderIv, of: renderOf, mf: renderMf, gx: renderGx, ob: renderOb, vp: renderVp, ivb: renderIvb, ofc: renderOfc, mm: renderMm, mp: renderMp, ar: renderAr, sc: renderSc, hf: renderHf, ps: renderPs, overall: renderOverall }[kind])(d);
         }).catch(function() { btn.disabled = false; out.innerHTML = '<div class="mv-unavail">Network error.</div>'; });
     }
     var qBtn = document.getElementById('mvQuantBtn'), pBtn = document.getElementById('mvPredBtn');
@@ -32128,7 +32350,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     if (fBtn) fBtn.addEventListener('click', function() { runExtra('flow', fBtn); });
     var plBtn = document.getElementById('mvPlanBtn'), pdfBtn = document.getElementById('mvPdfBtn');
     if (plBtn) plBtn.addEventListener('click', function() { runExtra('plan', plBtn); });
-    [['mvBtBtn', 'bt'], ['mvSrBtn', 'sr'], ['mvRsBtn', 'rs'], ['mvMcBtn', 'mc'], ['mvVfBtn', 'vf'], ['mvSeBtn', 'se'], ['mvPaBtn', 'pa'], ['mvGpBtn', 'gp'], ['mvGsBtn', 'gs'], ['mvOcBtn', 'oc'], ['mvEvBtn', 'ev'], ['mvIvBtn', 'iv'], ['mvOfBtn', 'of'], ['mvMfBtn', 'mf'], ['mvGxBtn', 'gx'], ['mvObBtn', 'ob'], ['mvVpBtn', 'vp'], ['mvOfcBtn', 'ofc'], ['mvMmBtn', 'mm'], ['mvMpBtn', 'mp'], ['mvArBtn', 'ar'], ['mvScBtn', 'sc'], ['mvHfBtn', 'hf'], ['mvPsBtn', 'ps']].forEach(function(x) {
+    [['mvBtBtn', 'bt'], ['mvSrBtn', 'sr'], ['mvRsBtn', 'rs'], ['mvMcBtn', 'mc'], ['mvVfBtn', 'vf'], ['mvSeBtn', 'se'], ['mvPaBtn', 'pa'], ['mvGpBtn', 'gp'], ['mvGsBtn', 'gs'], ['mvOcBtn', 'oc'], ['mvEvBtn', 'ev'], ['mvIvBtn', 'iv'], ['mvOfBtn', 'of'], ['mvMfBtn', 'mf'], ['mvGxBtn', 'gx'], ['mvObBtn', 'ob'], ['mvVpBtn', 'vp'], ['mvIvbBtn', 'ivb'], ['mvOfcBtn', 'ofc'], ['mvMmBtn', 'mm'], ['mvMpBtn', 'mp'], ['mvArBtn', 'ar'], ['mvScBtn', 'sc'], ['mvHfBtn', 'hf'], ['mvPsBtn', 'ps']].forEach(function(x) {
       var b = document.getElementById(x[0]);
       if (b) b.addEventListener('click', function() { runExtra(x[1], b); });
     });
