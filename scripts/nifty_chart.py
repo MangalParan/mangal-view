@@ -6137,7 +6137,7 @@ def _dash_orderflow_tf(candles, tf):
             'control': 'buyers' if delta_pct > 8 else ('sellers' if delta_pct < -8 else 'balanced'),
             'cvdChgPct': (cvd_chg / sum(vols[-21:]) * 100) if sum(vols[-21:]) else 0.0, 'priceChg': price_chg,
             'divergence': div, 'vspike': vspike, 'absorbBull': absorb_b, 'absorbBear': absorb_s, 'imbBuy': imb_b, 'imbSell': imb_s,
-            'poc': poc, 'vah': vah, 'val': val, 'vwap': vwap, 'location': loc_txt, 'atr': atr, 'hvn': hvn, 'lvn': lvn, 'pattern': pat, 'exhaustion': exh}
+            'poc': poc, 'vah': vah, 'val': val, 'vwap': vwap, 'location': loc_txt, 'atr': atr, 'hvn': hvn, 'lvn': lvn, 'pattern': pat, 'exhaustion': exh, 'profile': [[lo + (k + 0.5) * step, bins[k]] for k in range(nb)], 'binStep': step}
 
 def _dash_flow_setup(score, ref, atr, last):
     """Entry / SL / TP from the order-flow read: levels come from the volume profile
@@ -6288,7 +6288,7 @@ def _dash_orderflow(tv):
         if not r or r.get('noVolume'):
             out_rows.append({'tf': t, 'noVolume': True})
         else:
-            out_rows.append(dict({'tf': t}, **{k: (round(v, 4) if isinstance(v, float) else v) for k, v in r.items()}))
+            out_rows.append(dict({'tf': t}, **{k: (round(v, 4) if isinstance(v, float) else v) for k, v in r.items() if k not in ('profile', 'binStep')}))
     return {'noVolume': False, 'control': control, 'score': round(score, 3), 'source': src, 'rows': out_rows, 'comments': C, 'setup': setup}
 
 @app.route('/api/dashboard/orderflow', methods=['GET'])
@@ -6306,6 +6306,59 @@ def dashboard_orderflow():
         return jsonify({'success': False, 'error': 'No candle data for ' + tv}), 502
     if r.get('noVolume'):
         return jsonify({'success': False, 'error': 'This feed carries no volume for ' + tv + ', so order flow cannot be computed.'})
+    r.update({'success': True, 'tvSymbol': tv})
+    return jsonify(r)
+
+# --- Symbol tab: Order-flow chart (candles + volume profile + delta / CVD, with POC, VAH, VAL, VWAP, HVN, LVN marked). ---
+def _dash_ofchart(tv, tf):
+    src = tv + '1!' if tv in ('NSE:NIFTY', 'NSE:BANKNIFTY') else tv
+    cs = _dash_candles(src, tf) or []
+    if len(cs) < 40:
+        return {'error': 'Not enough %s candles for %s' % (tf, src)}
+    r = _dash_orderflow_tf(cs, tf)
+    if not r or r.get('noVolume'):
+        return {'error': 'This feed carries no volume for %s, so the order-flow chart cannot be drawn.' % src}
+    N_ = 100
+    view = cs[-N_:]
+    try:
+        vw_all = [x['value'] for x in compute_vwap(cs)] if tf != '1d' else None
+    except Exception:
+        vw_all = None
+    if vw_all is None or len(vw_all) != len(cs):
+        vw_all = []
+        for i in range(len(cs)):
+            w = cs[max(0, i - 19):i + 1]
+            vv = sum(c.get('volume', 0) or 0 for c in w)
+            vw_all.append(sum((c['high'] + c['low'] + c['close']) / 3 * (c.get('volume', 0) or 0) for c in w) / vv if vv else None)
+    vw = vw_all[-len(view):]
+    bars, cvd, run = [], [], 0.0
+    for c in view:
+        v = c.get('volume', 0) or 0
+        rng = c['high'] - c['low']
+        d = v * ((c['close'] - c['low']) - (c['high'] - c['close'])) / rng if rng > 0 else 0.0
+        run += d
+        bars.append({'t': c['time'], 'o': c['open'], 'h': c['high'], 'l': c['low'], 'c': c['close'], 'v': v, 'd': round(d, 2)})
+        cvd.append(round(run, 2))
+    rd = lambda x: round(x, 4) if x is not None else None
+    return {'tf': tf, 'source': src, 'tz': 'IST' if tv.startswith(('NSE:', 'BSE:')) else 'UTC', 'bars': bars, 'cvd': cvd, 'vwapSeries': [rd(x) for x in vw],
+            'levels': {'poc': rd(r['poc']), 'vah': rd(r['vah']), 'val': rd(r['val']), 'vwap': rd(r['vwap']), 'hvn': [rd(x) for x in r['hvn']], 'lvn': [rd(x) for x in r['lvn']]},
+            'profile': [[rd(a_), round(b_, 2)] for a_, b_ in r['profile']], 'binStep': rd(r['binStep']), 'pattern': r['pattern'], 'exhaustion': r['exhaustion'], 'control': r['control'],
+            'deltaPct': round(r['deltaPct'], 1), 'location': r['location'], 'last': rd(r['last'])}
+
+@app.route('/api/dashboard/ofchart', methods=['GET'])
+@login_required
+def dashboard_ofchart():
+    import re as _re
+    tv = (request.args.get('tv') or '').strip().upper()
+    tf = (request.args.get('tf') or '5m').strip().lower()
+    if not _re.fullmatch(_DASH_TV_SYM_RE, tv) or tf not in _DASH_ANALYSIS_TF:
+        return jsonify({'success': False, 'error': 'Run Analyse first'}), 400
+    try:
+        r = _dash_ofchart(tv, tf)
+    except Exception as e:
+        return jsonify({'success': False, 'error': 'Order-flow chart failed: ' + str(e)[:200]}), 500
+    if r.get('error'):
+        return jsonify({'success': False, 'error': r['error']}), 502
     r.update({'success': True, 'tvSymbol': tv})
     return jsonify(r)
 
@@ -30677,6 +30730,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <span style="display:inline-flex;gap:4px;align-items:center"><button class="mv-analyse-btn" id="mvGxBtn" type="button">GEX (gamma exposure)</button></span>
             <button class="mv-analyse-btn" id="mvObBtn" type="button">Options buying</button>
             <button class="mv-analyse-btn" id="mvVpBtn" type="button">Volume-Price</button>
+            <span style="display:inline-flex;gap:4px;align-items:center"><button class="mv-analyse-btn" id="mvOfcBtn" type="button">Orderflow chart</button>
+              <select id="mvOfcTf" title="Chart timeframe" style="padding:6px 8px;border:1px solid #e6e1d6;border-radius:8px;font-size:12px"><option value="5m">5m</option><option value="15m">15m</option><option value="30m">30m</option><option value="1h">1h</option><option value="1d">1d</option></select></span>
             <button class="mv-analyse-btn" id="mvMmBtn" type="button">Multi Model</button>
             <button class="mv-analyse-btn" id="mvMm5Btn" type="button" title="Re-runs the Multi Model analysis on the 5-minute timeframe every 5 minutes and keeps the earlier results. Press again to stop.">5m Multi Model</button>
             <button class="mv-analyse-btn" id="mvScBtn" type="button">Scalping</button>
@@ -30715,6 +30770,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <div id="mvGxOut" style="margin-top:12px"></div>
           <div id="mvObOut" style="margin-top:12px"></div>
           <div id="mvVpOut" style="margin-top:12px"></div>
+          <div id="mvOfcOut" style="margin-top:12px"></div>
           <div id="mvMmOut" style="margin-top:12px"></div>
           <div id="mvMm5Out" style="margin-top:12px"></div>
           <div id="mvScOut" style="margin-top:12px"></div>
@@ -30964,7 +31020,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       body.innerHTML = '<div class="mv-unavail">Analysing…</div>';
       if (free) {
         curTv = null; curPlan = null;
-        ['mvSymbolActions', 'mvQuantOut', 'mvPredOut', 'mvOverallOut', 'mvAlgoOut', 'mvSentOut', 'mvFlowOut', 'mvPlanOut', 'mvBtOut', 'mvSrOut', 'mvRsOut', 'mvMcOut', 'mvVfOut', 'mvSeOut', 'mvPaOut', 'mvGpOut', 'mvGsOut', 'mvOcOut', 'mvEvOut', 'mvIvOut', 'mvOfOut', 'mvMfOut', 'mvGxOut', 'mvObOut', 'mvVpOut', 'mvMmOut', 'mvMpOut', 'mvArOut', 'mvScOut', 'mvHfOut', 'mvPsOut', 'mvPdfMsg'].forEach(function(id) { var e = document.getElementById(id); if (e) { e.style.display = id === 'mvSymbolActions' ? 'none' : ''; if (id !== 'mvSymbolActions') e.innerHTML = ''; } });
+        ['mvSymbolActions', 'mvQuantOut', 'mvPredOut', 'mvOverallOut', 'mvAlgoOut', 'mvSentOut', 'mvFlowOut', 'mvPlanOut', 'mvBtOut', 'mvSrOut', 'mvRsOut', 'mvMcOut', 'mvVfOut', 'mvSeOut', 'mvPaOut', 'mvGpOut', 'mvGsOut', 'mvOcOut', 'mvEvOut', 'mvIvOut', 'mvOfOut', 'mvMfOut', 'mvGxOut', 'mvObOut', 'mvVpOut', 'mvMmOut', 'mvOfcOut', 'mvMpOut', 'mvArOut', 'mvScOut', 'mvHfOut', 'mvPsOut', 'mvPdfMsg'].forEach(function(id) { var e = document.getElementById(id); if (e) { e.style.display = id === 'mvSymbolActions' ? 'none' : ''; if (id !== 'mvSymbolActions') e.innerHTML = ''; } });
       }
       resultCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       if (btn) btn.disabled = true;
@@ -31761,6 +31817,68 @@ HTML_PAGE = r"""<!DOCTYPE html>
         mm5Run();
       });
     })();
+    function renderOfc(d) {
+      var B = d.bars, n = B.length, L = d.levels;
+      var W = 920, H = 560, ml = 8, mr = 70, pw = 110, top = 8, ph = 330, dh = 70, ch = 70, gap = 14;
+      var cw = W - ml - mr - pw - 6;
+      var lo = Infinity, hi = -Infinity;
+      B.forEach(function(b) { if (b.l < lo) lo = b.l; if (b.h > hi) hi = b.h; });
+      [L.poc, L.vah, L.val].forEach(function(x) { if (x != null) { lo = Math.min(lo, x); hi = Math.max(hi, x); } });
+      var padp = (hi - lo) * 0.04 || 1; lo -= padp; hi += padp;
+      var py = function(p) { return top + (hi - p) / (hi - lo) * ph; };
+      var bw = cw / n, px = function(i) { return ml + (i + 0.5) * bw; };
+      var f = function(x) { return Number(x).toFixed(Math.abs(x) >= 100 ? 2 : 4); };
+      var s = '<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;height:auto;background:#fff;border:1px solid #e6e1d6;border-radius:8px;font-family:inherit">';
+      // grid
+      for (var g = 0; g <= 5; g++) { var gp = lo + (hi - lo) * g / 5; s += '<line x1="' + ml + '" x2="' + (ml + cw) + '" y1="' + py(gp) + '" y2="' + py(gp) + '" stroke="#f0ece2"/><text x="' + (W - mr + 4) + '" y="' + (py(gp) + 3) + '" font-size="10" fill="#8a8474">' + f(gp) + '</text>'; }
+      // value area band
+      if (L.vah != null && L.val != null) s += '<rect x="' + ml + '" y="' + py(L.vah) + '" width="' + cw + '" height="' + Math.max(1, py(L.val) - py(L.vah)) + '" fill="#4a7fd6" opacity="0.07"/>';
+      // volume profile (right)
+      var pmax = Math.max.apply(null, d.profile.map(function(q) { return q[1]; })) || 1, bh = Math.max(2, Math.abs(py(d.profile[0][0]) - py(d.profile[1] ? d.profile[1][0] : d.profile[0][0])) - 1), x0 = ml + cw + 4;
+      d.profile.forEach(function(q) {
+        var inVA = L.val != null && q[0] >= L.val && q[0] <= L.vah, w = q[1] / pmax * (pw - 6), isPoc = Math.abs(q[0] - L.poc) <= d.binStep * 0.51;
+        s += '<rect x="' + x0 + '" y="' + (py(q[0]) - bh / 2) + '" width="' + w + '" height="' + bh + '" fill="' + (isPoc ? '#e08a1e' : (inVA ? '#7aa2e3' : '#cfc9b8')) + '" opacity="0.9"/>';
+      });
+      // level lines
+      var line = function(p, col, dash, lbl, w) { if (p == null) return ''; return '<line x1="' + ml + '" x2="' + (ml + cw) + '" y1="' + py(p) + '" y2="' + py(p) + '" stroke="' + col + '" stroke-width="' + (w || 1) + '"' + (dash ? ' stroke-dasharray="' + dash + '"' : '') + '/>' +
+        '<text x="' + (ml + 3) + '" y="' + (py(p) - 3) + '" font-size="10" font-weight="600" fill="' + col + '">' + lbl + ' ' + f(p) + '</text>'; };
+      s += line(L.poc, '#e08a1e', '', 'POC', 1.6) + line(L.vah, '#3b6fc4', '6 3', 'VAH', 1.2) + line(L.val, '#3b6fc4', '6 3', 'VAL', 1.2);
+      (L.hvn || []).forEach(function(p) { s += line(p, '#1a7f4b', '2 3', 'HVN'); });
+      (L.lvn || []).forEach(function(p) { s += line(p, '#c0392b', '2 3', 'LVN'); });
+      // candles
+      B.forEach(function(b, i) {
+        var up = b.c >= b.o, col = up ? '#1a7f4b' : '#c0392b', x = px(i), yo = py(b.o), yc = py(b.c);
+        s += '<line x1="' + x + '" x2="' + x + '" y1="' + py(b.h) + '" y2="' + py(b.l) + '" stroke="' + col + '"/><rect x="' + (x - bw * 0.35) + '" y="' + Math.min(yo, yc) + '" width="' + (bw * 0.7) + '" height="' + Math.max(1, Math.abs(yc - yo)) + '" fill="' + col + '"/>';
+      });
+      // VWAP series
+      var vp = []; d.vwapSeries.forEach(function(v, i) { if (v != null) vp.push(px(i).toFixed(1) + ',' + py(v).toFixed(1)); });
+      if (vp.length > 1) s += '<polyline fill="none" stroke="#8e44ad" stroke-width="1.8" points="' + vp.join(' ') + '"/>';
+      if (L.vwap != null) s += '<text x="' + (W - mr + 4) + '" y="' + (py(L.vwap) + 3) + '" font-size="10" font-weight="700" fill="#8e44ad">VWAP ' + f(L.vwap) + '</text>';
+      // last price tag + exhaustion marker
+      s += '<line x1="' + ml + '" x2="' + (ml + cw) + '" y1="' + py(d.last) + '" y2="' + py(d.last) + '" stroke="#1d1b16" stroke-width="0.8" stroke-dasharray="1 2"/><text x="' + (W - mr + 4) + '" y="' + (py(d.last) + ((L.vwap != null && Math.abs(py(d.last) - py(L.vwap)) < 13) ? (py(d.last) >= py(L.vwap) ? 12 : -4) : -4)) + '" font-size="10" font-weight="700" fill="#1d1b16">LAST ' + f(d.last) + '</text>';
+      if (d.exhaustion) {
+        var ex = d.exhaustion, buy = ex.type === 'buy', ey = py(ex.price), ec = buy ? '#c0392b' : '#1a7f4b', ex_ = px(n - 1);
+        s += '<polygon points="' + (ex_ - 7) + ',' + (buy ? ey - 16 : ey + 16) + ' ' + (ex_ + 7) + ',' + (buy ? ey - 16 : ey + 16) + ' ' + ex_ + ',' + (buy ? ey - 4 : ey + 4) + '" fill="' + ec + '"/><text x="' + (ex_ - 10) + '" y="' + (buy ? ey - 20 : ey + 28) + '" font-size="10" font-weight="700" fill="' + ec + '" text-anchor="end">EXHAUSTION ' + f(ex.price) + '</text>';
+      }
+      // delta histogram
+      var dy0 = top + ph + gap, dmax = Math.max.apply(null, B.map(function(b) { return Math.abs(b.d); })) || 1;
+      s += '<text x="' + ml + '" y="' + (dy0 - 3) + '" font-size="10" fill="#8a8474">DELTA per bar (buy − sell volume)</text><line x1="' + ml + '" x2="' + (ml + cw) + '" y1="' + (dy0 + dh / 2) + '" y2="' + (dy0 + dh / 2) + '" stroke="#d9d4c4"/>';
+      B.forEach(function(b, i) { var h = Math.abs(b.d) / dmax * (dh / 2 - 2); s += '<rect x="' + (px(i) - bw * 0.35) + '" y="' + (b.d >= 0 ? dy0 + dh / 2 - h : dy0 + dh / 2) + '" width="' + (bw * 0.7) + '" height="' + Math.max(0.5, h) + '" fill="' + (b.d >= 0 ? '#1a7f4b' : '#c0392b') + '" opacity="0.85"/>'; });
+      // CVD
+      var cy0 = dy0 + dh + gap + 10, cmin = Math.min.apply(null, d.cvd), cmax = Math.max.apply(null, d.cvd), cr = (cmax - cmin) || 1;
+      s += '<text x="' + ml + '" y="' + (cy0 - 3) + '" font-size="10" fill="#8a8474">CUMULATIVE DELTA (CVD)</text><rect x="' + ml + '" y="' + cy0 + '" width="' + cw + '" height="' + ch + '" fill="none" stroke="#f0ece2"/><polyline fill="none" stroke="#1d1b16" stroke-width="1.5" points="' +
+        d.cvd.map(function(v, i) { return px(i).toFixed(1) + ',' + (cy0 + ch - (v - cmin) / cr * ch).toFixed(1); }).join(' ') + '"/>';
+      // time axis
+      var ty = cy0 + ch + 14, fmt = function(t) { var q = new Date(t * 1000), m = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][q.getUTCMonth()], p2 = function(x) { return (x < 10 ? '0' : '') + x; }; return d.tf === '1d' ? q.getUTCDate() + ' ' + m : q.getUTCDate() + ' ' + m + ' ' + p2(q.getUTCHours()) + ':' + p2(q.getUTCMinutes()); };
+      for (var k = 0; k < 5; k++) { var ii = Math.round((n - 1) * k / 4); s += '<text x="' + px(ii) + '" y="' + ty + '" font-size="10" fill="#8a8474" text-anchor="' + (k === 0 ? 'start' : (k === 4 ? 'end' : 'middle')) + '">' + fmt(B[ii].t) + '</text>'; }
+      s += '</svg>';
+      var chip = function(c, t) { return '<span style="display:inline-flex;align-items:center;gap:4px;margin-right:10px"><span style="width:14px;height:0;border-top:2px solid ' + c + '"></span>' + t + '</span>'; };
+      var col = d.control === 'buyers' ? '#1a7f4b' : (d.control === 'sellers' ? '#c0392b' : '#8a8474');
+      return '<div class="mv-lbl" style="margin-bottom:6px">ORDER FLOW CHART — ' + esc(d.tvSymbol) + ' · ' + esc(d.tf.toUpperCase()) + ' <span style="color:#8a8474;font-weight:400">(last ' + n + ' bars' + (d.source !== d.tvSymbol ? ', volume from ' + esc(d.source) : '') + ', times ' + d.tz + ')</span></div>' +
+        '<div style="font-size:13px;margin-bottom:6px"><b style="color:' + col + '">' + esc(d.control.toUpperCase()) + '</b> (delta ' + (d.deltaPct >= 0 ? '+' : '') + d.deltaPct + '%) · ' + esc(d.pattern) + ' · price ' + esc(d.location) + (d.exhaustion ? ' · <b style="color:' + (d.exhaustion.type === 'buy' ? '#c0392b' : '#1a7f4b') + '">' + esc(d.exhaustion.text) + '</b>' : '') + '</div>' +
+        s + '<div style="font-size:11.5px;color:#5b5648;margin-top:6px">' + chip('#e08a1e', 'POC (most-traded price)') + chip('#3b6fc4', 'VAH / VAL (70% value area, shaded)') + chip('#8e44ad', 'VWAP') + chip('#1a7f4b', 'HVN (high-volume node)') + chip('#c0392b', 'LVN (low-volume node)') + '</div>' +
+        '<div style="font-size:11.5px;color:#8a8474;margin-top:4px">The profile on the right is the volume traded at each price over the plotted bars. Price tends to stall at HVNs and move quickly through LVNs. Delta and CVD are estimated from each candle\'s close position within its range × volume (no bid/ask data), so they approximate aggressive buying and selling.</div>';
+    }
     function renderVp(d) {
       var colr = function(s) { return s === 'LONG BUILDUP' ? 'mv-bias-bull' : (s === 'SHORT BUILDUP' ? 'mv-bias-bear' : ''); };
       var sty = function(s) { return s === 'SHORT COVERING' ? 'color:#1a7f4b' : (s === 'LONG UNWINDING' ? 'color:#c0392b' : ''); };
@@ -31974,19 +32092,20 @@ HTML_PAGE = r"""<!DOCTYPE html>
       if (b) b.addEventListener('click', function() { m5Open('USD'); });
     })();
     function runExtra(kind, btn) {
-      var out = document.getElementById({ quant: 'mvQuantOut', pred: 'mvPredOut', overall: 'mvOverallOut', algo: 'mvAlgoOut', sent: 'mvSentOut', flow: 'mvFlowOut', plan: 'mvPlanOut', bt: 'mvBtOut', sr: 'mvSrOut', rs: 'mvRsOut', mc: 'mvMcOut', vf: 'mvVfOut', se: 'mvSeOut', pa: 'mvPaOut', gp: 'mvGpOut', gs: 'mvGsOut', oc: 'mvOcOut', ev: 'mvEvOut', iv: 'mvIvOut', of: 'mvOfOut', mf: 'mvMfOut', gx: 'mvGxOut', ob: 'mvObOut', vp: 'mvVpOut', mm: 'mvMmOut', mp: 'mvMpOut', ar: 'mvArOut', sc: 'mvScOut', hf: 'mvHfOut', ps: 'mvPsOut' }[kind]);
+      var out = document.getElementById({ quant: 'mvQuantOut', pred: 'mvPredOut', overall: 'mvOverallOut', algo: 'mvAlgoOut', sent: 'mvSentOut', flow: 'mvFlowOut', plan: 'mvPlanOut', bt: 'mvBtOut', sr: 'mvSrOut', rs: 'mvRsOut', mc: 'mvMcOut', vf: 'mvVfOut', se: 'mvSeOut', pa: 'mvPaOut', gp: 'mvGpOut', gs: 'mvGsOut', oc: 'mvOcOut', ev: 'mvEvOut', iv: 'mvIvOut', of: 'mvOfOut', mf: 'mvMfOut', gx: 'mvGxOut', ob: 'mvObOut', vp: 'mvVpOut', ofc: 'mvOfcOut', mm: 'mvMmOut', mp: 'mvMpOut', ar: 'mvArOut', sc: 'mvScOut', hf: 'mvHfOut', ps: 'mvPsOut' }[kind]);
       if (!curTv) { out.innerHTML = '<div class="mv-unavail">Run Analyse first.</div>'; return; }
-      out.innerHTML = '<div class="mv-unavail">' + ({ quant: 'Running quant analysis…', pred: 'Building predictions…', overall: 'Combining all analyses…', algo: 'Identifying the active algorithm…', sent: 'Reading sentiment (ratings, news, volatility)…', flow: 'Analysing order flow…', plan: 'Building the trade plan from every analysis…', bt: 'Replaying the plan over historical candles…', sr: 'Mapping support and resistance…', rs: 'Comparing with benchmarks…', mc: 'Simulating 3,000 price paths…', vf: 'Fitting the volatility model…', se: 'Computing seasonality…', pa: 'Scanning candlestick and chart patterns…', gp: 'Analysing gaps…', gs: 'Simulating delta-hedged straddles…', oc: 'Reading the option chain (OI, IV, max pain)…', ev: 'Building the event calendar…', iv: 'Loading several expiries and building the IV surface…', of: 'Measuring OI build-up and unwinding…', mf: 'Building the volume profile, delta and futures OI flow…', gx: 'Computing dealer gamma exposure by strike…', ob: 'Running every model and ranking calls and puts…', vp: 'Comparing price and volume on 5 timeframes…', mm: 'Running every model on every timeframe…', mp: 'Scanning sessions for pump-and-dump footprints…', ar: 'Measuring basis, parity, basket gaps and market-making edge…', sc: 'Scanning 5m scalp setups and backtesting them…', hf: 'Measuring micro-structure on 1-minute bars…', ps: 'Sizing the position…' }[kind]) + ' (fetches 5 timeframes, can take ~20s)</div>';
+      out.innerHTML = '<div class="mv-unavail">' + ({ quant: 'Running quant analysis…', pred: 'Building predictions…', overall: 'Combining all analyses…', algo: 'Identifying the active algorithm…', sent: 'Reading sentiment (ratings, news, volatility)…', flow: 'Analysing order flow…', plan: 'Building the trade plan from every analysis…', bt: 'Replaying the plan over historical candles…', sr: 'Mapping support and resistance…', rs: 'Comparing with benchmarks…', mc: 'Simulating 3,000 price paths…', vf: 'Fitting the volatility model…', se: 'Computing seasonality…', pa: 'Scanning candlestick and chart patterns…', gp: 'Analysing gaps…', gs: 'Simulating delta-hedged straddles…', oc: 'Reading the option chain (OI, IV, max pain)…', ev: 'Building the event calendar…', iv: 'Loading several expiries and building the IV surface…', of: 'Measuring OI build-up and unwinding…', mf: 'Building the volume profile, delta and futures OI flow…', gx: 'Computing dealer gamma exposure by strike…', ob: 'Running every model and ranking calls and puts…', vp: 'Comparing price and volume on 5 timeframes…', ofc: 'Drawing the order-flow chart…', mm: 'Running every model on every timeframe…', mp: 'Scanning sessions for pump-and-dump footprints…', ar: 'Measuring basis, parity, basket gaps and market-making edge…', sc: 'Scanning 5m scalp setups and backtesting them…', hf: 'Measuring micro-structure on 1-minute bars…', ps: 'Sizing the position…' }[kind]) + ' (fetches 5 timeframes, can take ~20s)</div>';
       if (kind === 'ps' && !(parseFloat(document.getElementById('mvPsCap').value) > 0)) { out.innerHTML = '<div class="mv-unavail">Enter your trading capital first.</div>'; return; }
       btn.disabled = true;
-      fetch('/api/dashboard/' + ({ quant: 'quant', pred: 'predict', overall: 'overall', algo: 'algo', sent: 'sentiment', flow: 'orderflow', plan: 'tradeplan', bt: 'backtest', sr: 'srmap', rs: 'relstrength', mc: 'mcone', vf: 'volforecast', se: 'seasonality', pa: 'patterns', gp: 'gaps', gs: 'gammascalp', oc: 'optionchain', ev: 'events', iv: 'ivsurface', of: 'oiflow', mf: 'mprofile', gx: 'gex', ob: 'optbuy', vp: 'volprice', mm: 'multimodel', mp: 'manipulation', ar: 'arbitrage', sc: 'scalping', hf: 'hft', ps: 'possize' }[kind]) + '?tv=' + encodeURIComponent(curTv) +
+      fetch('/api/dashboard/' + ({ quant: 'quant', pred: 'predict', overall: 'overall', algo: 'algo', sent: 'sentiment', flow: 'orderflow', plan: 'tradeplan', bt: 'backtest', sr: 'srmap', rs: 'relstrength', mc: 'mcone', vf: 'volforecast', se: 'seasonality', pa: 'patterns', gp: 'gaps', gs: 'gammascalp', oc: 'optionchain', ev: 'events', iv: 'ivsurface', of: 'oiflow', mf: 'mprofile', gx: 'gex', ob: 'optbuy', vp: 'volprice', ofc: 'ofchart', mm: 'multimodel', mp: 'manipulation', ar: 'arbitrage', sc: 'scalping', hf: 'hft', ps: 'possize' }[kind]) + '?tv=' + encodeURIComponent(curTv) +
         (kind === 'ps' ? psQuery() : '') + ((kind === 'oc' || kind === 'gx') ? '&exp=' + encodeURIComponent(document.getElementById('mvOcExp').value) : '') +
+        (kind === 'ofc' ? '&tf=' + encodeURIComponent(document.getElementById('mvOfcTf').value) : '') +
         ((kind === 'gs' && document.getElementById('mvGsIv') && document.getElementById('mvGsIv').value) ? '&iv=' + encodeURIComponent(document.getElementById('mvGsIv').value) : '') +
         ((kind === 'mc' && curPlan && curPlan.side) ? '&side=' + curPlan.side + '&entry=' + curPlan.entry + '&sl=' + curPlan.sl + '&tp1=' + curPlan.tp1 + '&tp2=' + curPlan.tp2 : ''))
         .then(function(r) { return r.json(); }).then(function(d) {
           btn.disabled = false;
           if (!d || !d.success) { out.innerHTML = '<div class="mv-unavail">' + esc((d && d.error) || 'Failed') + '</div>'; return; }
-          out.innerHTML = ({ quant: renderQuant, pred: renderPred, algo: renderAlgo, sent: renderSent, flow: renderFlow, plan: renderPlan, bt: renderBt, sr: renderSr, rs: renderRs, mc: renderMc, vf: renderVf, se: renderSe, pa: renderPa, gp: renderGp, gs: renderGs, oc: renderOc, ev: renderEv, iv: renderIv, of: renderOf, mf: renderMf, gx: renderGx, ob: renderOb, vp: renderVp, mm: renderMm, mp: renderMp, ar: renderAr, sc: renderSc, hf: renderHf, ps: renderPs, overall: renderOverall }[kind])(d);
+          out.innerHTML = ({ quant: renderQuant, pred: renderPred, algo: renderAlgo, sent: renderSent, flow: renderFlow, plan: renderPlan, bt: renderBt, sr: renderSr, rs: renderRs, mc: renderMc, vf: renderVf, se: renderSe, pa: renderPa, gp: renderGp, gs: renderGs, oc: renderOc, ev: renderEv, iv: renderIv, of: renderOf, mf: renderMf, gx: renderGx, ob: renderOb, vp: renderVp, ofc: renderOfc, mm: renderMm, mp: renderMp, ar: renderAr, sc: renderSc, hf: renderHf, ps: renderPs, overall: renderOverall }[kind])(d);
         }).catch(function() { btn.disabled = false; out.innerHTML = '<div class="mv-unavail">Network error.</div>'; });
     }
     var qBtn = document.getElementById('mvQuantBtn'), pBtn = document.getElementById('mvPredBtn');
@@ -32001,7 +32120,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     if (fBtn) fBtn.addEventListener('click', function() { runExtra('flow', fBtn); });
     var plBtn = document.getElementById('mvPlanBtn'), pdfBtn = document.getElementById('mvPdfBtn');
     if (plBtn) plBtn.addEventListener('click', function() { runExtra('plan', plBtn); });
-    [['mvBtBtn', 'bt'], ['mvSrBtn', 'sr'], ['mvRsBtn', 'rs'], ['mvMcBtn', 'mc'], ['mvVfBtn', 'vf'], ['mvSeBtn', 'se'], ['mvPaBtn', 'pa'], ['mvGpBtn', 'gp'], ['mvGsBtn', 'gs'], ['mvOcBtn', 'oc'], ['mvEvBtn', 'ev'], ['mvIvBtn', 'iv'], ['mvOfBtn', 'of'], ['mvMfBtn', 'mf'], ['mvGxBtn', 'gx'], ['mvObBtn', 'ob'], ['mvVpBtn', 'vp'], ['mvMmBtn', 'mm'], ['mvMpBtn', 'mp'], ['mvArBtn', 'ar'], ['mvScBtn', 'sc'], ['mvHfBtn', 'hf'], ['mvPsBtn', 'ps']].forEach(function(x) {
+    [['mvBtBtn', 'bt'], ['mvSrBtn', 'sr'], ['mvRsBtn', 'rs'], ['mvMcBtn', 'mc'], ['mvVfBtn', 'vf'], ['mvSeBtn', 'se'], ['mvPaBtn', 'pa'], ['mvGpBtn', 'gp'], ['mvGsBtn', 'gs'], ['mvOcBtn', 'oc'], ['mvEvBtn', 'ev'], ['mvIvBtn', 'iv'], ['mvOfBtn', 'of'], ['mvMfBtn', 'mf'], ['mvGxBtn', 'gx'], ['mvObBtn', 'ob'], ['mvVpBtn', 'vp'], ['mvOfcBtn', 'ofc'], ['mvMmBtn', 'mm'], ['mvMpBtn', 'mp'], ['mvArBtn', 'ar'], ['mvScBtn', 'sc'], ['mvHfBtn', 'hf'], ['mvPsBtn', 'ps']].forEach(function(x) {
       var b = document.getElementById(x[0]);
       if (b) b.addEventListener('click', function() { runExtra(x[1], b); });
     });
