@@ -6083,8 +6083,16 @@ def _dash_orderflow_tf(candles, tf):
     for k in range(1, nb - 1):
         if bins[k] >= bins[k - 1] and bins[k] >= bins[k + 1] and bins[k] >= 1.25 * mean_b and k != poc_i:
             hvn.append(lo + (k + 0.5) * step)
-        if bins[k] <= bins[k - 1] and bins[k] <= bins[k + 1] and bins[k] <= 0.6 * mean_b:
-            lvn.append(lo + (k + 0.5) * step)
+        if 2 <= k <= nb - 3 and bins[k] <= bins[k - 1] and bins[k] <= bins[k + 1]:
+            # a trough counts when it is clearly thinner than the busier price areas on both sides
+            flank = min(max(bins[:k]), max(bins[k + 1:]))
+            if flank > 0 and bins[k] <= 0.88 * flank and bins[k] <= 1.05 * mean_b:
+                lvn.append(lo + (k + 0.5) * step)
+    if not lvn and nb > 6:
+        # no clear trough: mark the thinnest interior price level (price travels fastest through it)
+        kmin = min(range(2, nb - 2), key=lambda k: bins[k])
+        if bins[kmin] <= 0.9 * mean_b:
+            lvn.append(lo + (kmin + 0.5) * step)
     hvn = sorted(hvn, key=lambda x: abs(x - last))[:3]
     lvn = sorted(lvn, key=lambda x: abs(x - last))[:3]
     # ---- exhaustion / reversal point: price stretched to the edge of the recent range with fading order flow ----
