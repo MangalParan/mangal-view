@@ -6077,11 +6077,67 @@ def _dash_orderflow_tf(candles, tf):
         except Exception:
             vwap = None
     loc_txt = 'above value area' if last > vah else ('below value area' if last < val else 'inside value area')
+    # ---- volume nodes: local peaks (HVN) and troughs (LVN) of the profile, nearest to price first ----
+    mean_b = tot / nb if nb else 0.0
+    hvn, lvn = [], []
+    for k in range(1, nb - 1):
+        if bins[k] >= bins[k - 1] and bins[k] >= bins[k + 1] and bins[k] >= 1.25 * mean_b and k != poc_i:
+            hvn.append(lo + (k + 0.5) * step)
+        if bins[k] <= bins[k - 1] and bins[k] <= bins[k + 1] and bins[k] <= 0.6 * mean_b:
+            lvn.append(lo + (k + 0.5) * step)
+    hvn = sorted(hvn, key=lambda x: abs(x - last))[:3]
+    lvn = sorted(lvn, key=lambda x: abs(x - last))[:3]
+    # ---- exhaustion / reversal point: price stretched to the edge of the recent range with fading order flow ----
+    last_c = candles[-1]
+    lrng = last_c['high'] - last_c['low']
+    loc30 = (last - lo30) / (hi30 - lo30) if hi30 > lo30 else 0.5
+    climax = bool(vspike and vspike >= 1.8)
+    exh = None
+    for side in ('buy', 'sell'):
+        up = side == 'buy'
+        if (up and loc30 < 0.8) or (not up and loc30 > 0.2):
+            continue
+        ev = []
+        if div == ('bearish' if up else 'bullish'):
+            ev.append('delta divergence')
+        if (absorb_s if up else absorb_b) > 0:
+            ev.append('absorption at the %s' % ('high' if up else 'low'))
+        if climax and lrng > 0 and ((last_c['close'] - last_c['low']) / lrng < 0.45 if up else (last_c['close'] - last_c['low']) / lrng > 0.55):
+            ev.append('volume climax with rejection wick')
+        if (delta[-1] < 0 if up else delta[-1] > 0) and (closes[-1] > closes[-4] if up else closes[-1] < closes[-4]):
+            ev.append('last-bar delta against the move')
+        if (cvd[-1] < cvd[-6] if up else cvd[-1] > cvd[-6]) and (closes[-1] > closes[-6] if up else closes[-1] < closes[-6]):
+            ev.append('CVD not confirming')
+        if len(ev) >= 2:
+            lvl = max(c['high'] for c in candles[-5:]) if up else min(c['low'] for c in candles[-5:])
+            exh = {'type': side, 'price': lvl, 'evidence': ev, 'text': ('Buying exhaustion - reversal DOWN risk near %.2f' if up else 'Selling exhaustion - reversal UP risk near %.2f') % lvl}
+            break
+    # ---- order-flow pattern (most specific first) ----
+    if exh:
+        pat = 'Exhaustion - ' + ('buyers tiring at the high' if exh['type'] == 'buy' else 'sellers tiring at the low')
+    elif div == 'bearish':
+        pat = 'Bearish delta divergence (rally lacks buyers)'
+    elif div == 'bullish':
+        pat = 'Bullish delta divergence (selloff lacks sellers)'
+    elif absorb_b > absorb_s and absorb_b > 0:
+        pat = 'Buy absorption (heavy volume held near lows)'
+    elif absorb_s > absorb_b and absorb_s > 0:
+        pat = 'Sell absorption (heavy volume held near highs)'
+    elif imb_b > imb_s and imb_b > 0:
+        pat = 'Buy imbalance (aggressive buying bars)'
+    elif imb_s > imb_b and imb_s > 0:
+        pat = 'Sell imbalance (aggressive selling bars)'
+    elif delta_pct > 8 and price_chg > 0 and cvd_chg > 0:
+        pat = 'Buyers driving the rally (price and CVD rising)'
+    elif delta_pct < -8 and price_chg < 0 and cvd_chg < 0:
+        pat = 'Sellers driving the decline (price and CVD falling)'
+    else:
+        pat = 'Balanced rotation (no dominant pattern)'
     return {'noVolume': False, 'last': last, 'deltaPct': delta_pct, 'lastDeltaPct': last_delta_pct,
             'control': 'buyers' if delta_pct > 8 else ('sellers' if delta_pct < -8 else 'balanced'),
             'cvdChgPct': (cvd_chg / sum(vols[-21:]) * 100) if sum(vols[-21:]) else 0.0, 'priceChg': price_chg,
             'divergence': div, 'vspike': vspike, 'absorbBull': absorb_b, 'absorbBear': absorb_s, 'imbBuy': imb_b, 'imbSell': imb_s,
-            'poc': poc, 'vah': vah, 'val': val, 'vwap': vwap, 'location': loc_txt, 'atr': atr}
+            'poc': poc, 'vah': vah, 'val': val, 'vwap': vwap, 'location': loc_txt, 'atr': atr, 'hvn': hvn, 'lvn': lvn, 'pattern': pat, 'exhaustion': exh}
 
 def _dash_flow_setup(score, ref, atr, last):
     """Entry / SL / TP from the order-flow read: levels come from the volume profile
@@ -31094,17 +31150,19 @@ HTML_PAGE = r"""<!DOCTYPE html>
       var col = bull ? '#1a7f4b' : (bear ? '#c0392b' : '#8a8474');
       var h = '<div class="mv-lbl" style="margin-bottom:6px">ORDER FLOW ANALYSIS — ' + esc(d.tvSymbol) + (d.source !== d.tvSymbol ? ' (volume from ' + esc(d.source) + ')' : '') + '</div>' +
         '<div style="font-size:20px;font-weight:700;color:' + col + '">' + esc(d.control) + ' <span style="font-size:12px;font-weight:400;color:#5b5648">· score ' + (d.score >= 0 ? '+' : '') + n2(d.score, 2) + '</span></div>' +
-        '<div class="mv-tf-table-wrap" style="margin-top:8px"><table class="mv-tf-table"><thead><tr><th>TF</th><th>Delta %</th><th>Control</th><th>Last bar Δ%</th><th>CVD (20b)</th><th>Diverg.</th><th>Vol ×</th><th>Absorb ▲/▼</th><th>Imbal. B/S</th><th>POC</th><th>VAL–VAH</th><th>VWAP</th><th>Price</th></tr></thead><tbody>';
+        '<div class="mv-tf-table-wrap" style="margin-top:8px"><table class="mv-tf-table"><thead><tr><th>TF</th><th>Delta %</th><th>Control</th><th>Last bar Δ%</th><th>CVD (20b)</th><th>Diverg.</th><th>Vol ×</th><th>Absorb ▲/▼</th><th>Imbal. B/S</th><th>Order flow pattern</th><th>Exhaustion / reversal point</th><th>POC</th><th>VAL–VAH</th><th>LVN</th><th>HVN</th><th>VWAP</th><th>Price</th></tr></thead><tbody>';
       d.rows.forEach(function(r) {
         var lab = TF_LABEL[r.tf];
-        if (r.noVolume) { h += '<tr><td><b>' + lab + '</b></td><td colspan="12" style="color:#8a8474">no volume data</td></tr>'; return; }
+        if (r.noVolume) { h += '<tr><td><b>' + lab + '</b></td><td colspan="16" style="color:#8a8474">no volume data</td></tr>'; return; }
         var cc = r.control === 'buyers' ? 'mv-bias-bull' : (r.control === 'sellers' ? 'mv-bias-bear' : 'mv-bias-flat');
         h += '<tr><td><b>' + lab + '</b></td><td class="' + cc + '">' + (r.deltaPct >= 0 ? '+' : '') + n2(r.deltaPct, 1) + '</td><td class="' + cc + '">' + esc(r.control) + '</td>' +
           '<td>' + (r.lastDeltaPct >= 0 ? '+' : '') + n2(r.lastDeltaPct, 0) + '</td>' +
           '<td class="' + (r.cvdChgPct > 0 ? 'mv-bias-bull' : 'mv-bias-bear') + '">' + (r.cvdChgPct > 0 ? '↑' : '↓') + ' ' + n2(Math.abs(r.cvdChgPct), 1) + '%</td>' +
           '<td class="' + (r.divergence === 'bullish' ? 'mv-bias-bull' : (r.divergence === 'bearish' ? 'mv-bias-bear' : '')) + '">' + (r.divergence || '—') + '</td>' +
           '<td>' + (r.vspike != null ? n2(r.vspike, 1) + '×' : '—') + '</td><td>' + r.absorbBull + ' / ' + r.absorbBear + '</td><td>' + r.imbBuy + ' / ' + r.imbSell + '</td>' +
-          '<td>' + n2(r.poc) + '</td><td>' + n2(r.val) + '–' + n2(r.vah) + '</td><td>' + (r.vwap != null ? n2(r.vwap) : '—') + '</td><td>' + esc(r.location.replace(' value area', ' VA')) + '</td></tr>';
+          '<td style="text-align:left;font-size:11px;min-width:130px">' + esc(r.pattern || '—') + '</td>' +
+          '<td class="' + (r.exhaustion ? (r.exhaustion.type === 'buy' ? 'mv-bias-bear' : 'mv-bias-bull') : '') + '" style="text-align:left;font-size:11px;min-width:150px">' + (r.exhaustion ? '<b>' + esc(r.exhaustion.text) + '</b><div style="color:#8a8474;font-weight:400">' + esc(r.exhaustion.evidence.join('; ')) + '</div>' : '—') + '</td>' +
+          '<td>' + n2(r.poc) + '</td><td>' + n2(r.val) + '–' + n2(r.vah) + '</td><td>' + ((r.lvn || []).length ? r.lvn.slice(0, 2).map(function(x) { return n2(x); }).join(', ') : '—') + '</td><td>' + ((r.hvn || []).length ? r.hvn.slice(0, 2).map(function(x) { return n2(x); }).join(', ') : '—') + '</td><td>' + (r.vwap != null ? n2(r.vwap) : '—') + '</td><td>' + esc(r.location.replace(' value area', ' VA')) + '</td></tr>';
       });
       h += '</tbody></table></div>';
       if (d.setup) {
