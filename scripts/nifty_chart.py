@@ -7291,6 +7291,7 @@ def _dash_report_pdf(tv):
         f_mc = ex.submit(_dash_mcone, tv); f_vf = ex.submit(_dash_volforecast, tv); f_se = ex.submit(_dash_seasonality, tv)
         f_pa = ex.submit(_dash_patterns, tv); f_gp = ex.submit(_dash_gaps, tv)
         f_gs = ex.submit(_dash_gammascalp, tv)
+        f_vp = ex.submit(_dash_volprice, tv); f_ivb = ex.submit(_dash_ivb, tv); f_fp = ex.submit(_dash_footprint, tv, '5m'); f_gb = ex.submit(_dash_gammablast, tv); f_mm = ex.submit(_dash_multimodel, tv, None)
         f_sc = ex.submit(_dash_scalping, tv); f_hf = ex.submit(_dash_hft, tv); f_oc = ex.submit(_dash_optionchain, tv); f_mp = ex.submit(_dash_manip, tv); f_ar = ex.submit(_dash_arb, tv); f_ev = ex.submit(_dash_events, tv); f_iv = ex.submit(_dash_ivsurf, tv); f_mf = ex.submit(_dash_mprofile, tv); f_gx = ex.submit(_dash_gex, tv)
         mcr = f_mc.result(); vfr = f_vf.result(); ser = f_se.result(); par = f_pa.result(); gpr = f_gp.result()
         try: gsr = f_gs.result()
@@ -7316,6 +7317,13 @@ def _dash_report_pdf(tv):
         try: gxr = f_gx.result()
         except Exception: gxr = None
         if gxr and gxr.get('error'): gxr = None
+        def _opt(f):
+            try:
+                r_ = f.result()
+            except Exception:
+                return None
+            return None if (not r_ or (isinstance(r_, dict) and r_.get('error'))) else r_
+        vpr, ivbr, fpr, gbr, mmr = _opt(f_vp), _opt(f_ivb), _opt(f_fp), _opt(f_gb), _opt(f_mm)
     try: obr = _dash_optbuy(tv, 0, {'ov': ov, 'mf': mfr, 'gx': gxr, 'ev': evr, 'oc': ocr})
     except Exception: obr = None
     if obr and obr.get('error'): obr = None
@@ -7454,6 +7462,14 @@ def _dash_report_pdf(tv):
                 r['tf'].upper(), r['deltaPct'], r['control'], r['lastDeltaPct'], r['cvdChgPct'], r['divergence'] or '-', _pf(r['vspike'], 1), r['absorbBull'], r['absorbBear'],
                 r['imbBuy'], r['imbSell'], _pf(r['poc']), '%s-%s' % (_pf(r['val']), _pf(r['vah'])), _pf(r['vwap'])))
         pdf.mono(fh, fr, 6.2)
+        pr_ = []
+        for r in fl['rows']:
+            if r.get('noVolume'):
+                continue
+            pr_.append('%-3s %-46s %-44s %-22s %s' % (r['tf'].upper(), (r.get('pattern') or '-')[:46], ((r['exhaustion']['text']) if r.get('exhaustion') else '-')[:44],
+                       ', '.join(_pf(x) for x in (r.get('lvn') or [])[:2]) or '-', ', '.join(_pf(x) for x in (r.get('hvn') or [])[:2]) or '-'))
+        if pr_:
+            pdf.mono('%-3s %-46s %-44s %-22s %s' % ('TF', 'Order-flow pattern', 'Exhaustion / reversal point', 'LVN (low-volume node)', 'HVN (high-volume node)'), pr_, 5.6)
         for c in fl['comments']:
             pdf.para(c['text'], 8.6, label=c['title'])
 
@@ -7702,6 +7718,75 @@ def _dash_report_pdf(tv):
         for s_ in obr['structures']:
             pdf.para('%s: entry debit %s, SL %s, TP1 %s, TP2 %s' % (s_['legs'], _pf(s_['entry']), _pf(s_['sl']), _pf(s_['tp1']), _pf(s_['tp2'])), 8.6, label=s_['name'])
         for c in obr['comments']:
+            pdf.para(c['text'], 8.4, label=c['title'])
+
+    # 28) Volume-Price
+    if vpr:
+        pdf.heading('28. Volume-Price (build-up / unwinding by timeframe)')
+        pdf.para('%s (volume-price score %+.2f). Volume is used as the participation measure (not open interest). Source: %s.' % (vpr['bias'], vpr['score'], vpr['source']), 9.0, colr(vpr['bias']), bold=True)
+        vrows = []
+        for r_ in vpr['rows']:
+            if not r_.get('bar'):
+                vrows.append('%-3s %s' % (r_['tf'].upper(), r_.get('error', 'no data'))); continue
+            b_, w_ = r_['bar'], r_['swing']
+            vrows.append('%-3s %10s | %-15s %-8s %+6.2f%% %5.2fx | %-15s %-8s %+6.2f%% %5.2fx' % (r_['tf'].upper(), _pf(r_['close']), b_['signal'], b_['strength'], b_['chg'], b_['volRatio'], w_['signal'], w_['strength'], w_['chg'], w_['volRatio']))
+        pdf.mono('%-3s %10s | %-15s %-8s %7s %6s | %-15s %-8s %7s %6s' % ('TF', 'Close', 'Last bar', 'Strength', 'Price', 'Vol', 'Last 5 bars', 'Strength', 'Price', 'Vol'), vrows, 6.0)
+        for c in vpr['comments']:
+            pdf.para(c['text'], 8.4, label=c['title'])
+
+    # 29) Multi Model
+    if mmr:
+        pdf.heading('29. Multi Model (every model on every timeframe)')
+        cols = [('of', 'Flow'), ('mp', 'Profile'), ('vp', 'Vol-Px'), ('mtf', 'MTF'), ('quant', 'Quant'), ('ov', 'Overall'), ('ob', 'OptBuy'), ('gs', 'GammaSc'), ('gx', 'GEX')]
+        mrows = []
+        for r_ in mmr['rows']:
+            cell = lambda k: ('-' if k not in r_['cells'] else ('%+.2f' % r_['cells'][k]['s'] if r_['cells'][k]['s'] is not None else r_['cells'][k]['txt'][:7]))
+            pl_ = r_['plan']
+            mrows.append('%-4s ' % r_['tf'].upper() + ' '.join('%7s' % cell(k) for k, _n in cols) + ' %-5s %5d %9s %9s %9s %9s' % (r_['side'], r_['conf'], _pf(pl_['entry']) if pl_ else '-', _pf(pl_['sl']) if pl_ else '-', _pf(pl_['tp1']) if pl_ else '-', _pf(pl_['tp2']) if pl_ else '-'))
+        pdf.mono('%-4s ' % 'TF' + ' '.join('%7s' % n_ for _k, n_ in cols) + ' %-5s %5s %9s %9s %9s %9s' % ('Sig', 'Conf', 'Entry', 'SL', 'TP1', 'TP2'), mrows, 5.6)
+        allr = next((r_ for r_ in mmr['rows'] if r_['tf'] == 'ALL'), None)
+        if allr:
+            sy = [(n_, allr['cells'][k]) for k, n_ in (('mp', 'Market profile'), ('ov', 'Overall'), ('ob', 'Options buying'), ('gx', 'GEX'), ('gs', 'Gamma scalping')) if k in allr['cells']]
+            pdf.para('Combined: %s, score %+.2f, confidence %d, %d%% agreement. Symbol-wide models: %s.' % (allr['side'], allr['score'], allr['conf'], allr['agree'], '; '.join('%s %s' % (n_, c_['txt']) for n_, c_ in sy) or 'none'), 8.6, label='ALL row')
+        pdf.para(mmr['note'], 7.8, GREY)
+
+    # 30) IVB
+    if ivbr:
+        pdf.heading('30. IVB - Initial Balance')
+        I_ = ivbr['ib']
+        pdf.para('%s - %s (score %+.2f)' % (ivbr['bias'], ivbr['state'], ivbr['score']), 9.2, colr(ivbr['bias']), bold=True)
+        pdf.kv([('Session', ivbr['date']), ('IB high', _pf(I_['h'])), ('IB low', _pf(I_['l'])), ('IB mid', _pf(I_['mid'])), ('IB range', '%s (%.2f%%)' % (_pf(I_['range']), I_['pct'])), ('IB size', I_['size']), ('Last', _pf(ivbr['last'])), ('Day range', '%.2fx IB' % ivbr['dayRangeX'])], 8.6)
+        pdf.mono('%-8s %-8s %-11s %-9s %-9s %-9s %s' % ('Date', 'IB %', 'Outcome', 'Ext up', 'Ext down', 'Range', 'Close'), ['%-8s %-8s %-11s %-9s %-9s %-9s %s' % (h_['date'], '%.2f' % h_['ibPct'], h_['outcome'], ('%.2fx' % h_['extUp']) if h_['extUp'] else '-', ('%.2fx' % h_['extDn']) if h_['extDn'] else '-', '%.2fx' % h_['dayRangeX'], h_['close']) for h_ in ivbr['hist']], 7)
+        plan_rows(ivbr['plans'])
+        for c in ivbr['comments']:
+            pdf.para(c['text'], 8.4, label=c['title'])
+
+    # 31) Footprint
+    if fpr:
+        pdf.heading('31. Footprint (5m, estimated from 1m candles)')
+        pdf.para('%s in control: net delta %+d on %s volume over the last %d bars. Point of control %s, value area %s - %s.' % (fpr['control'], fpr['totDelta'], format(fpr['totVol'], ','), len(fpr['bars']), _pf(fpr['pocP']), _pf(fpr['valP']), _pf(fpr['vahP'])), 9.0, colr('BULL' if fpr['control'] == 'BUYERS' else ('BEAR' if fpr['control'] == 'SELLERS' else 'X')), bold=True)
+        pdf.mono('%-6s %9s %9s %9s %9s %9s %7s %9s %s' % ('Time', 'Open', 'High', 'Low', 'Close', 'Volume', 'Delta', 'POC', 'Imbal.'),
+                 ['%-6s %9s %9s %9s %9s %9s %+7d %9s %d buy / %d sell' % (datetime.utcfromtimestamp(b_['t']).strftime('%H:%M'), _pf(b_['o']), _pf(b_['h']), _pf(b_['l']), _pf(b_['c']), b_['v'], b_['d'],
+                  _pf(fpr['base'] + (b_['poc'] + 0.5) * fpr['tick']) if b_['poc'] is not None else '-', sum(1 for q_ in b_['imb'] if q_[1] == 'B'), sum(1 for q_ in b_['imb'] if q_[1] == 'S')) for b_ in fpr['bars'][-14:]], 6.4)
+        if fpr['stacks']:
+            pdf.mono('%-6s %-5s %-21s %s' % ('Bar', 'Side', 'Zone', 'Levels'), ['%-6s %-5s %-21s %d' % (datetime.utcfromtimestamp(fpr['bars'][z_['bar']]['t']).strftime('%H:%M'), 'BUY' if z_['side'] == 'B' else 'SELL', '%s-%s' % (_pf(z_['lo']), _pf(z_['hi'])), z_['n']) for z_ in fpr['stacks']], 7)
+        plan_rows(fpr['plans'])
+        for c in fpr['comments']:
+            pdf.para(c['text'], 8.4, label=c['title'])
+
+    # 32) Gamma Blast
+    if gbr:
+        pdf.heading('32. Gamma Blast')
+        pdf.para('%s blast potential (%d/100) - %s' % (gbr['grade'], gbr['score'], gbr['phase']), 9.2, colr('BEAR' if gbr['grade'] == 'HIGH' else 'X'), bold=True)
+        pdf.kv([('Spot', _pf(gbr['spot'])), ('Expiry', '%s (%.1f d)' % (gbr['expiry'], gbr['dte'])), ('ATM IV', '%.1f%%' % gbr['atmIV']), ('Implied day move', _pf(gbr['expDay'])), ('Move to expiry', _pf(gbr['expExpiry'])), ('ATM gamma x', '%.1f' % gbr['ampGamma']),
+                ('Range used', '%d%%' % round(gbr['rangeUsed'] * 100)), ('Trigger up', _pf(gbr['trigUp'])), ('Trigger down', _pf(gbr['trigDn'])), ('Chain', 'live' if gbr['live'] else 'theoretical')], 8.4)
+        pdf.mono('%-42s %6s %5s  %s' % ('Blast factor', 'Score', 'Wt', 'Reading'), ['%-42s %6.2f %5.1f  %s' % (x_['name'][:42], x_['score'], x_['w'], x_['why'][:60]) for x_ in gbr['factors']], 6.4)
+        if gbr['table']:
+            pdf.mono('%-10s %3s %8s %7s %7s %7s %7s %7s %9s %9s' % ('Contract', 'OTM', 'Premium', 'Delta', 'x0.5%', 'x1%', 'x1.5%', 'x2%', '2x needs', '3x needs'),
+                     ['%-10s %3d %8.2f %+7.2f %6.2fx %6.2fx %6.2fx %6.2fx %9s %9s' % ('%d %s' % (t_['strike'], t_['type']), t_['otm'], t_['prem'], t_['delta'], t_['mult']['0.5'], t_['mult']['1.0'], t_['mult']['1.5'], t_['mult']['2.0'], _pf(t_['lvl2x']), _pf(t_['lvl3x'])) for t_ in gbr['table']], 6.4)
+        for p_ in gbr['plans']:
+            pdf.para('BUY %s %d %s on a 5m close %s %s: entry about %s, SL %s, TP1 %s (index %s), TP2 %s (index %s)' % (gbr['base'], p_['strike'], p_['type'], 'above' if p_['type'] == 'CE' else 'below', _pf(p_['trigger']), _pf(p_['entry']), _pf(p_['sl']), _pf(p_['tp1']), _pf(p_['tp1Under']), _pf(p_['tp2']), _pf(p_['tp2Under'])), 8.6, label='Plan ' + p_['type'])
+        for c in gbr['comments']:
             pdf.para(c['text'], 8.4, label=c['title'])
 
     pdf.space(8)
@@ -31345,8 +31430,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
               <input id="mvPsMargin" type="number" min="0.5" max="100" step="0.1" placeholder="Margin %" title="Margin required as % of position value (leave empty for a typical value for this exchange)" style="width:84px;padding:6px 8px;border:1px solid #e6e1d6;border-radius:8px;font-size:12px">
               <input id="mvPsLot" type="number" min="0" step="any" value="1" title="Lot size / contract multiplier (1 for shares and FX units; e.g. 75 for a NIFTY lot)" style="width:64px;padding:6px 8px;border:1px solid #e6e1d6;border-radius:8px;font-size:12px"><span style="font-size:11px;color:#8a8474">lot</span>
               <select id="mvPsSrc" title="Where entry / stop loss come from" style="padding:6px 8px;border:1px solid #e6e1d6;border-radius:8px;font-size:12px"><option value="plan">Trade plan</option><option value="scalp">Scalping plan</option><option value="hft">HFT plan</option></select></span>
+            <button class="mv-analyse-btn" id="mvAllBtn" type="button" title="Runs every analysis for this symbol and shows the detailed results one after another" style="background:#1a7f4b;color:#fff">All analysis</button>
             <button class="mv-analyse-btn" id="mvPdfBtn" type="button" style="background:#1d1b16;color:#fff">Download PDF</button>
           </div>
+          <div id="mvAllOut" style="margin-top:12px"></div>
           <div id="mvQuantOut" style="margin-top:12px"></div>
           <div id="mvPredOut" style="margin-top:12px"></div>
           <div id="mvOverallOut" style="margin-top:12px"></div>
@@ -31626,7 +31713,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       body.innerHTML = '<div class="mv-unavail">Analysing…</div>';
       if (free) {
         curTv = null; curPlan = null;
-        ['mvSymbolActions', 'mvQuantOut', 'mvPredOut', 'mvOverallOut', 'mvAlgoOut', 'mvSentOut', 'mvFlowOut', 'mvPlanOut', 'mvBtOut', 'mvSrOut', 'mvRsOut', 'mvMcOut', 'mvVfOut', 'mvSeOut', 'mvPaOut', 'mvGpOut', 'mvGsOut', 'mvOcOut', 'mvEvOut', 'mvIvOut', 'mvOfOut', 'mvMfOut', 'mvGxOut', 'mvObOut', 'mvVpOut', 'mvMmOut', 'mvOfcOut', 'mvIvbOut', 'mvFpOut', 'mvGbOut', 'mvMpOut', 'mvArOut', 'mvScOut', 'mvHfOut', 'mvPsOut', 'mvPdfMsg'].forEach(function(id) { var e = document.getElementById(id); if (e) { e.style.display = id === 'mvSymbolActions' ? 'none' : ''; if (id !== 'mvSymbolActions') e.innerHTML = ''; } });
+        ['mvSymbolActions', 'mvQuantOut', 'mvPredOut', 'mvOverallOut', 'mvAlgoOut', 'mvSentOut', 'mvFlowOut', 'mvPlanOut', 'mvBtOut', 'mvSrOut', 'mvRsOut', 'mvMcOut', 'mvVfOut', 'mvSeOut', 'mvPaOut', 'mvGpOut', 'mvGsOut', 'mvOcOut', 'mvEvOut', 'mvIvOut', 'mvOfOut', 'mvMfOut', 'mvGxOut', 'mvObOut', 'mvVpOut', 'mvMmOut', 'mvOfcOut', 'mvIvbOut', 'mvFpOut', 'mvGbOut', 'mvAllOut', 'mvMpOut', 'mvArOut', 'mvScOut', 'mvHfOut', 'mvPsOut', 'mvPdfMsg'].forEach(function(id) { var e = document.getElementById(id); if (e) { e.style.display = id === 'mvSymbolActions' ? 'none' : ''; if (id !== 'mvSymbolActions') e.innerHTML = ''; } });
       }
       resultCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       if (btn) btn.disabled = true;
@@ -32819,6 +32906,107 @@ HTML_PAGE = r"""<!DOCTYPE html>
       if (a) a.addEventListener('click', function() { m5Open('INR'); });
       if (b) b.addEventListener('click', function() { m5Open('USD'); });
     })();
+    var ALL_EP = { overall: 'overall', plan: 'tradeplan', mm: 'multimodel', quant: 'quant', pred: 'predict', algo: 'algo', sent: 'sentiment', flow: 'orderflow', ofc: 'ofchart', fp: 'footprint', vp: 'volprice', mf: 'mprofile', ivb: 'ivb', of: 'oiflow',
+      ob: 'optbuy', oc: 'optionchain', gx: 'gex', gb: 'gammablast', gs: 'gammascalp', iv: 'ivsurface', ev: 'events', bt: 'backtest', sr: 'srmap', rs: 'relstrength', mc: 'mcone', vf: 'volforecast', se: 'seasonality', pa: 'patterns', gp: 'gaps',
+      sc: 'scalping', hf: 'hft', mp: 'manipulation', ar: 'arbitrage' };
+    var ALL_GROUPS = [
+      ['Overall view and trade plan', [['overall', 'Overall analysis'], ['plan', 'Trade plan'], ['mm', 'Multi Model'], ['quant', 'Quant'], ['pred', 'Predictive'], ['algo', 'Identify algorithm'], ['sent', 'Sentiment']]],
+      ['Order flow and volume', [['flow', 'Order flow'], ['ofc', 'Orderflow chart'], ['fp', 'Footprint'], ['vp', 'Volume-Price'], ['mf', 'Market profile & volume flow'], ['ivb', 'IVB (Initial Balance)'], ['of', 'OI build-up flow']]],
+      ['Options and derivatives', [['ob', 'Options buying'], ['oc', 'Option chain'], ['gx', 'GEX (gamma exposure)'], ['gb', 'Gamma Blast'], ['gs', 'Gamma scalping'], ['iv', 'IV surface & event vol'], ['ev', 'Event calendar']]],
+      ['Research', [['bt', 'Backtest'], ['sr', 'Support & resistance'], ['rs', 'Relative strength'], ['mc', 'Monte-Carlo cone'], ['vf', 'Volatility forecast'], ['se', 'Seasonality'], ['pa', 'Patterns'], ['gp', 'Gaps']]],
+      ['Short-term and market structure', [['sc', 'Scalping'], ['hf', 'High frequency'], ['mp', 'Manipulation detector'], ['ar', 'Arbitrage & market making']]]
+    ];
+    function allRender(kind, d) {
+      return ({ overall: renderOverall, plan: renderPlan, mm: renderMm, quant: renderQuant, pred: renderPred, algo: renderAlgo, sent: renderSent, flow: renderFlow, ofc: renderOfc, fp: renderFp, vp: renderVp, mf: renderMf, ivb: renderIvb, of: renderOf,
+        ob: renderOb, oc: renderOc, gx: renderGx, gb: renderGb, gs: renderGs, iv: renderIv, ev: renderEv, bt: renderBt, sr: renderSr, rs: renderRs, mc: renderMc, vf: renderVf, se: renderSe, pa: renderPa, gp: renderGp, sc: renderSc, hf: renderHf, mp: renderMp, ar: renderAr }[kind])(d);
+    }
+    function allHeadline(kind, d) {
+      var g = function(f) { try { var v = f(); return (typeof v === 'string' && /undefined|null|NaN/.test(v)) ? null : v; } catch (e) { return null; } };
+      switch (kind) {
+        case 'overall': return g(function() { return d.bias + ' ' + d.conviction + '%'; });
+        case 'plan': return g(function() { return d.direction + ' ' + d.conviction + '%'; });
+        case 'mm': return g(function() { var r = d.rows[d.rows.length - 1]; return r.side + ' (conf ' + r.conf + ')'; });
+        case 'quant': return g(function() { return d.bias.bias; });
+        case 'sent': return g(function() { return d.label; });
+        case 'flow': return g(function() { return d.control; });
+        case 'fp': return g(function() { return d.control + ' in control'; });
+        case 'vp': return g(function() { return d.bias; });
+        case 'mf': return g(function() { return d.bias; });
+        case 'ivb': return g(function() { return d.bias; });
+        case 'ob': return g(function() { return d.grade; });
+        case 'oc': return g(function() { return d.bias; });
+        case 'gx': return g(function() { return d.regime; });
+        case 'gb': return g(function() { return d.grade + ' blast ' + d.score; });
+        case 'gs': return g(function() { return d.decision; });
+        case 'sc': return g(function() { return d.decision; });
+      }
+      return null;
+    }
+    function allTone(t) {
+      t = String(t || '').toUpperCase();
+      if (/BEAR|SELL|SHORT|NEGATIVE|DOWN/.test(t) && !/BUYERS/.test(t)) return -1;
+      if (/BULL|BUY|LONG|POSITIVE|UP\b/.test(t)) return 1;
+      return 0;
+    }
+    var allBusy = false;
+    function runAll(btn) {
+      var out = document.getElementById('mvAllOut');
+      if (!curTv) { out.innerHTML = '<div class="mv-unavail">Run Analyse first.</div>'; return; }
+      if (allBusy) return;
+      allBusy = true; btn.disabled = true;
+      var sym = curTv, queue = [], total = 0, done = 0, data = {};
+      var h = '<div class="mv-lbl" style="margin-bottom:6px">ALL ANALYSIS — ' + esc(sym) + '</div><div id="mvAllProg" style="font-size:12.5px;color:#5b5648;margin-bottom:8px"></div><div id="mvAllSummary"></div>';
+      ALL_GROUPS.forEach(function(g, gi) {
+        h += '<div class="mv-lbl" style="margin:16px 0 4px;font-size:13px">' + (gi + 1) + '. ' + esc(g[0]).toUpperCase() + '</div>';
+        g[1].forEach(function(it) {
+          queue.push(it); total++;
+          h += '<details open style="border:1px solid #e6e1d6;border-radius:8px;margin:6px 0;padding:6px 10px;background:#fff"><summary style="cursor:pointer;font-weight:700;font-size:13px">' + esc(it[1]) + ' <span id="mvAllSt_' + it[0] + '" style="font-weight:400;font-size:11.5px;color:#8a8474">⏳ waiting…</span></summary><div id="mvAllBody_' + it[0] + '" style="margin-top:8px"></div></details>';
+        });
+      });
+      out.innerHTML = h;
+      var prog = document.getElementById('mvAllProg');
+      var upd = function() { prog.textContent = 'Running every analysis… ' + done + ' of ' + total + ' finished' + (done === total ? ' — complete.' : ' (heavy models can take up to a minute).'); };
+      upd();
+      var query = function(kind) {
+        return '?tv=' + encodeURIComponent(sym) + ((kind === 'oc' || kind === 'gx') ? '&exp=' + encodeURIComponent(document.getElementById('mvOcExp').value) : '') +
+          ((kind === 'ofc' || kind === 'fp') ? '&tf=' + encodeURIComponent(document.getElementById(kind === 'ofc' ? 'mvOfcTf' : 'mvFpTf').value) : '');
+      };
+      var finish = function() {
+        var chips = [], bull = 0, bear = 0, neu = 0;
+        ALL_GROUPS.forEach(function(g) { g[1].forEach(function(it) {
+          var d = data[it[0]]; if (!d) return;
+          var hl = allHeadline(it[0], d); if (!hl) return;
+          var t = allTone(hl); if (t > 0) bull++; else if (t < 0) bear++; else neu++;
+          chips.push('<span style="display:inline-block;margin:2px 6px 2px 0;padding:3px 9px;border-radius:999px;font-size:11.5px;border:1px solid #e6e1d6;background:' + (t > 0 ? '#e6f4ec' : (t < 0 ? '#fbe9e6' : '#f3f1ea')) + ';color:' + (t > 0 ? '#1a7f4b' : (t < 0 ? '#c0392b' : '#5b5648')) + '"><b>' + esc(it[1]) + ':</b> ' + esc(hl) + '</span>');
+        }); });
+        var mmr = data.mm && data.mm.rows ? data.mm.rows[data.mm.rows.length - 1] : null;
+        var sm = '<div style="border:2px solid #1d1b16;border-radius:10px;padding:10px 12px;background:#faf8f3"><div class="mv-lbl" style="margin-bottom:4px">SUMMARY</div>' +
+          '<div style="font-size:13px;margin-bottom:6px"><b>' + bull + '</b> bullish · <b>' + bear + '</b> bearish · <b>' + neu + '</b> neutral / informational across ' + chips.length + ' headline reads.' +
+          (mmr ? ' Multi Model (all timeframes): <b style="color:' + (mmr.side === 'BUY' ? '#1a7f4b' : (mmr.side === 'SELL' ? '#c0392b' : '#8a8474')) + '">' + esc(mmr.side) + '</b>, confidence ' + mmr.conf + (mmr.plan ? ' — entry ' + n2(mmr.plan.entry) + ', SL ' + n2(mmr.plan.sl) + ', TP1 ' + n2(mmr.plan.tp1) + ', TP2 ' + n2(mmr.plan.tp2) : '') + '.' : '') + '</div>' +
+          '<div>' + chips.join('') + '</div><div style="margin-top:8px"><button class="mv-analyse-btn" id="mvAllPdf" type="button" style="background:#1d1b16;color:#fff">Download PDF of all of this</button> <span style="font-size:11.5px;color:#8a8474">Sections below can be collapsed. Models disagree often — weigh the confluence, not any single line. Educational only, not financial advice.</span></div></div>';
+        document.getElementById('mvAllSummary').innerHTML = sm;
+        var pb = document.getElementById('mvAllPdf'), pdfb = document.getElementById('mvPdfBtn');
+        if (pb && pdfb) pb.addEventListener('click', function() { pdfb.click(); });
+        allBusy = false; btn.disabled = false;
+      };
+      var worker = function() {
+        var it = queue.shift();
+        if (!it) { if (--active === 0) finish(); return; }
+        var kind = it[0], st = document.getElementById('mvAllSt_' + kind), body = document.getElementById('mvAllBody_' + kind);
+        if (st) st.textContent = '⏳ running…';
+        var ctl = (typeof AbortController !== 'undefined') ? new AbortController() : null, tm = setTimeout(function() { if (ctl) ctl.abort(); }, 170000);
+        fetch('/api/dashboard/' + ALL_EP[kind] + query(kind), ctl ? { signal: ctl.signal } : {}).then(function(r) { return r.json(); }).then(function(d) {
+          clearTimeout(tm);
+          if (!d || !d.success) { if (st) st.textContent = '— not available'; body.innerHTML = '<div class="mv-unavail">' + esc((d && d.error) || 'Failed') + '</div>'; return; }
+          data[kind] = d;
+          try { body.innerHTML = allRender(kind, d); if (st) st.textContent = '✓'; }
+          catch (e) { if (st) st.textContent = '✗ display error'; body.innerHTML = '<div class="mv-unavail">Could not display this result.</div>'; }
+        }).catch(function() { clearTimeout(tm); if (st) st.textContent = '✗ failed'; body.innerHTML = '<div class="mv-unavail">Request failed or timed out.</div>'; }).then(function() { done++; upd(); worker(); });
+      };
+      var active = 4;
+      for (var w = 0; w < 4; w++) worker();
+    }
+    (function() { var b = document.getElementById('mvAllBtn'); if (b) b.addEventListener('click', function() { runAll(b); }); })();
     function runExtra(kind, btn) {
       var out = document.getElementById({ quant: 'mvQuantOut', pred: 'mvPredOut', overall: 'mvOverallOut', algo: 'mvAlgoOut', sent: 'mvSentOut', flow: 'mvFlowOut', plan: 'mvPlanOut', bt: 'mvBtOut', sr: 'mvSrOut', rs: 'mvRsOut', mc: 'mvMcOut', vf: 'mvVfOut', se: 'mvSeOut', pa: 'mvPaOut', gp: 'mvGpOut', gs: 'mvGsOut', oc: 'mvOcOut', ev: 'mvEvOut', iv: 'mvIvOut', of: 'mvOfOut', mf: 'mvMfOut', gx: 'mvGxOut', ob: 'mvObOut', vp: 'mvVpOut', fp: 'mvFpOut', gb: 'mvGbOut', ivb: 'mvIvbOut', ofc: 'mvOfcOut', mm: 'mvMmOut', mp: 'mvMpOut', ar: 'mvArOut', sc: 'mvScOut', hf: 'mvHfOut', ps: 'mvPsOut' }[kind]);
       if (!curTv) { out.innerHTML = '<div class="mv-unavail">Run Analyse first.</div>'; return; }
