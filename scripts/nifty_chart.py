@@ -6549,6 +6549,418 @@ def dashboard_ivb():
     r.update({'success': True, 'tvSymbol': tv})
     return jsonify(r)
 
+# --- Symbol tab: Footprint chart. Bid (sell) x ask (buy) volume at every price of every bar, estimated from lower-timeframe candles. ---
+_FP_SUB = {'1m': None, '5m': '1m', '15m': '5m', '1h': '15m'}
+
+def _fp_alloc(cells, c, tick, base, v):
+    """Spread one candle's volume over the price levels it touched. Buy volume is weighted toward the high of the candle and
+    sell volume toward the low; the buy share of the total is where the candle closed inside its range."""
+    if v <= 0:
+        return
+    lo_i = int(math.floor((c['low'] - base) / tick + 1e-9)); hi_i = int(math.floor((c['high'] - base) / tick + 1e-9))
+    if hi_i < lo_i:
+        hi_i = lo_i
+    n = hi_i - lo_i + 1
+    rng = c['high'] - c['low']
+    clv = (c['close'] - c['low']) / rng if rng > 0 else 0.5
+    buy_t = v * clv; sell_t = v - buy_t
+    if n == 1:
+        e = cells.setdefault(lo_i, [0.0, 0.0]); e[0] += sell_t; e[1] += buy_t
+        return
+    wb = [0.4 + 1.2 * (k / (n - 1.0)) for k in range(n)]
+    ws = [1.6 - 1.2 * (k / (n - 1.0)) for k in range(n)]
+    sb, ss = sum(wb), sum(ws)
+    for k in range(n):
+        e = cells.setdefault(lo_i + k, [0.0, 0.0])
+        e[0] += sell_t * ws[k] / ss; e[1] += buy_t * wb[k] / sb
+
+def _dash_footprint(tv, tf):
+    import bisect
+    src = tv + '1!' if tv in ('NSE:NIFTY', 'NSE:BANKNIFTY') else tv
+    par = _dash_candles(src, tf) or []
+    if len(par) < 30:
+        return {'error': 'Not enough %s candles for %s' % (tf, src)}
+    NB = 24
+    view = par[-NB:]
+    if sum((c.get('volume', 0) or 0) for c in par[-60:]) <= 0:
+        return {'error': 'This feed carries no volume for %s, so a footprint cannot be built.' % src}
+    subtf = _FP_SUB.get(tf)
+    sub = (_dash_candles(src, subtf) or []) if subtf else []
+    t_first = view[0]['time']
+    sub = [c for c in sub if c['time'] >= t_first]
+    detail = 'estimated from %s candles' % subtf if sub else 'estimated from the %s candles themselves' % tf
+    lo = min(c['low'] for c in view); hi = max(c['high'] for c in view)
+    tick = _vp_nice((hi - lo) / 34.0)
+    base = math.floor(lo / tick) * tick
+    nlev = int(math.floor((hi - base) / tick + 1e-9)) + 1
+    times = [c['time'] for c in view]
+    cellsets = [dict() for _ in view]
+    used_sub = 0
+    if sub:
+        for c in sub:
+            j = bisect.bisect_right(times, c['time']) - 1
+            if j < 0:
+                continue
+            v = c.get('volume', 0) or 0
+            if v > 0:
+                _fp_alloc(cellsets[j], c, tick, base, v); used_sub += 1
+        for j, cs_ in enumerate(cellsets):          # parents with no sub-bar volume fall back to their own candle
+            if not cs_:
+                _fp_alloc(cs_, view[j], tick, base, view[j].get('volume', 0) or 0)
+    else:
+        for j, c in enumerate(view):
+            _fp_alloc(cellsets[j], c, tick, base, c.get('volume', 0) or 0)
+    # rescale each bar so its footprint adds up to the bar's reported volume
+    for j, c in enumerate(view):
+        tot = sum(a + b for a, b in cellsets[j].values())
+        pv = c.get('volume', 0) or 0
+        if tot > 0 and pv > 0:
+            f = pv / tot
+            for e in cellsets[j].values():
+                e[0] *= f; e[1] *= f
+    allc = [a + b for cs_ in cellsets for a, b in cs_.values() if a + b > 0]
+    avg_cell = sum(allc) / len(allc) if allc else 1.0
+    minv = 0.5 * avg_cell
+    bars, prof = [], [0.0] * nlev
+    for j, c in enumerate(view):
+        cs_ = cellsets[j]
+        vol = sum(a + b for a, b in cs_.values()); dl = sum(b - a for a, b in cs_.values())
+        poc = max(cs_, key=lambda k: cs_[k][0] + cs_[k][1]) if cs_ else None
+        imb = []
+        for k in sorted(cs_):
+            a, b = cs_[k]
+            below = cs_.get(k - 1); above = cs_.get(k + 1)
+            if below and b >= 3.0 * max(below[0], 1e-9) and b >= minv:
+                imb.append([k, 'B'])
+            if above and a >= 3.0 * max(above[1], 1e-9) and a >= minv:
+                imb.append([k, 'S'])
+        for k, e in cs_.items():
+            if 0 <= k < nlev:
+                prof[k] += e[0] + e[1]
+        bars.append({'t': c['time'], 'o': c['open'], 'h': c['high'], 'l': c['low'], 'c': c['close'], 'v': round(vol), 'd': round(dl), 'poc': poc, 'imb': imb,
+                     'cells': {str(k): [round(e[0]), round(e[1])] for k, e in cs_.items() if 0 <= k < nlev}})
+    # stacked imbalances: 3+ consecutive levels of the same side within one bar
+    stacks = []
+    for j, b in enumerate(bars):
+        for side in ('B', 'S'):
+            ks = sorted(k for k, s_ in b['imb'] if s_ == side)
+            run = []
+            for k in ks + [None]:
+                if run and (k is None or k != run[-1] + 1):
+                    if len(run) >= 3:
+                        stacks.append({'bar': j, 'side': side, 'lo': round(base + run[0] * tick, 4), 'hi': round(base + (run[-1] + 1) * tick, 4), 'n': len(run)})
+                    run = []
+                if k is not None:
+                    run.append(k)
+    # window value area
+    poc_i, va_lo, va_hi = _vp_value_area(prof)
+    price = lambda k: round(base + (k + 0.5) * tick, 4)
+    last = view[-1]['close']
+    tot_v = sum(b['v'] for b in bars) or 1
+    tot_d = sum(b['d'] for b in bars)
+    d5 = sum(b['d'] for b in bars[-5:]); v5 = sum(b['v'] for b in bars[-5:]) or 1
+    atr = _bt_atr_series(par)[-1] or (hi - lo) / 10.0
+    avg_v = tot_v / len(bars)
+    cvd, run_ = [], 0
+    for b in bars:
+        run_ += b['d']; cvd.append(run_)
+    ctrl = 'BUYERS' if tot_d / tot_v > 0.06 else ('SELLERS' if tot_d / tot_v < -0.06 else 'NEITHER SIDE')
+    lastb = bars[-1]
+    C = []
+    C.append({'title': 'Verdict', 'text': '%s in control over the last %d %s bars: net delta %+d (%+.1f%% of %s volume); the last 5 bars show %+d (%+.1f%%). Cumulative delta %s over the window while price %s (%.2f to %.2f).' % (
+        ctrl, len(bars), tf, tot_d, tot_d / tot_v * 100, format(tot_v, ','), d5, d5 / v5 * 100, 'rose' if cvd[-1] > cvd[0] else 'fell', 'rose' if view[-1]['close'] > view[0]['open'] else 'fell', view[0]['open'], view[-1]['close'])})
+    rng = lastb['h'] - lastb['l']
+    loc = (lastb['c'] - lastb['l']) / rng if rng > 0 else 0.5
+    C.append({'title': 'Last bar', 'text': 'Volume %s (%.1fx the window average), delta %+d (%s). It closed in the %s of its range; its point of control is %s%s. %s' % (
+        format(lastb['v'], ','), lastb['v'] / avg_v if avg_v else 0, lastb['d'], 'buyers took the offer' if lastb['d'] > 0 else 'sellers hit the bid', 'upper third' if loc > 0.67 else ('lower third' if loc < 0.33 else 'middle'),
+        ('%.2f' % price(lastb['poc'])) if lastb['poc'] is not None else 'n/a', ' (near the high - buyers accepting higher prices)' if (lastb['poc'] is not None and lastb['poc'] >= nlev * 0.0 and (price(lastb['poc']) - lastb['l']) / max(rng, 1e-9) > 0.67) else (' (near the low - sellers accepting lower prices)' if (lastb['poc'] is not None and (price(lastb['poc']) - lastb['l']) / max(rng, 1e-9) < 0.33) else ''),
+        'Heavy volume - real participation.' if lastb['v'] > 1.5 * avg_v else ('Light volume - the move lacks conviction.' if lastb['v'] < 0.6 * avg_v else ''))})
+    bs_ = [s_ for s_ in stacks if s_['side'] == 'B']; ss_ = [s_ for s_ in stacks if s_['side'] == 'S']
+    def fz(s_):
+        return '%.2f-%.2f (%d levels, bar %s)' % (s_['lo'], s_['hi'], s_['n'], datetime.utcfromtimestamp(bars[s_['bar']]['t']).strftime('%H:%M' if tf != '1d' else '%d %b'))
+    C.append({'title': 'Stacked imbalances', 'text': ('Buy stacks (aggressive buying at 3+ consecutive prices - tends to act as support on a retest): ' + '; '.join(fz(s_) for s_ in bs_[-3:]) + '. ' if bs_ else 'No stacked buy imbalances in the window. ') +
+              ('Sell stacks (aggressive selling - tends to act as resistance on a retest): ' + '; '.join(fz(s_) for s_ in ss_[-3:]) + '.' if ss_ else 'No stacked sell imbalances in the window.')})
+    top = sorted(((a + b, j, int(k)) for j, bb in enumerate(bars) for k, (a, b) in bb['cells'].items()), reverse=True)[:3]
+    C.append({'title': 'Heaviest cells', 'text': 'The most-traded single price cells: ' + '; '.join('%.2f (%s contracts, bar %s)' % (price(k), format(int(v_), ','), datetime.utcfromtimestamp(bars[j]['t']).strftime('%H:%M' if tf != '1d' else '%d %b')) for v_, j, k in top) + '. Prices where heavy volume traded are accepted levels and often act as magnets or support/resistance.'})
+    pocs = [bb['poc'] for bb in bars if bb['poc'] is not None]
+    if len(pocs) >= 10:
+        a1, a2 = sum(pocs[-5:]) / 5.0, sum(pocs[-10:-5]) / 5.0
+        mig = 'rising' if a1 - a2 > 0.5 else ('falling' if a1 - a2 < -0.5 else 'flat')
+        C.append({'title': 'Point of control migration', 'text': 'The per-bar point of control is %s (last 5 bars average %.2f vs %.2f before): %s' % (mig, base + (a1 + 0.5) * tick, base + (a2 + 0.5) * tick, {'rising': 'value is moving up - buyers are paying higher prices and being accepted.', 'falling': 'value is moving down - sellers are accepting lower prices.', 'flat': 'value is not migrating - balance / rotation.'}[mig])})
+    hh = max(range(len(bars)), key=lambda j: bars[j]['h'] * (j >= len(bars) - 12)); ll = min(range(len(bars)), key=lambda j: bars[j]['l'] if j >= len(bars) - 12 else 1e18)
+    dv = None
+    if bars[-1]['h'] >= max(b_['h'] for b_ in bars[-12:]) * 0.9999 and bars[-1]['d'] < 0 and cvd[-1] < max(cvd[-6:]):
+        dv = 'Bearish: price is at a recent high but the last bar\'s delta is negative and cumulative delta has stopped rising - the push lacks buying.'
+    elif bars[-1]['l'] <= min(b_['l'] for b_ in bars[-12:]) * 1.0001 and bars[-1]['d'] > 0 and cvd[-1] > min(cvd[-6:]):
+        dv = 'Bullish: price is at a recent low but the last bar\'s delta is positive and cumulative delta has stopped falling - the push lacks selling.'
+    C.append({'title': 'Delta divergence', 'text': dv or 'No price / delta divergence at the latest bar.'})
+    ab = [j for j, b_ in enumerate(bars[-12:], len(bars) - 12) if b_['v'] > 1.5 * avg_v and (b_['h'] - b_['l']) < 0.7 * atr]
+    C.append({'title': 'Absorption', 'text': ('High-volume, small-range bars at %s: heavy trading that did not move price means the other side absorbed it. At a low it is bullish if price then holds; at a high bearish.' % ', '.join(datetime.utcfromtimestamp(bars[j]['t']).strftime('%H:%M' if tf != '1d' else '%d %b') for j in ab[-3:])) if ab else 'No absorption bars (heavy volume with a small range) in the last 12 bars.'})
+    # plans from the nearest relevant stack
+    plans = []
+    mk = _vf_mkplan
+    cand_b = [s_ for s_ in bs_ if s_['hi'] <= last + 0.2 * atr]
+    cand_s = [s_ for s_ in ss_ if s_['lo'] >= last - 0.2 * atr]
+    if cand_b and ctrl != 'SELLERS':
+        z = max(cand_b, key=lambda s_: s_['hi'])
+        plans.append(mk(1, 'Retest of the buy-imbalance stack', z['hi'], z['lo'] - 0.3 * atr, z['hi'] + 1.6 * max(z['hi'] - (z['lo'] - 0.3 * atr), 0.5 * atr), z['hi'] + 3.0 * max(z['hi'] - (z['lo'] - 0.3 * atr), 0.5 * atr), ctrl == 'BUYERS' and abs(last - z['hi']) <= 0.5 * atr,
+                        'BUY LIMIT at %.2f (top of the stack)' % z['hi'], 'Needs buy delta to return on the retest (positive delta, no new sell stack). A close below %.2f means the zone failed.' % z['lo'], atr))
+    if cand_s and ctrl != 'BUYERS':
+        z = min(cand_s, key=lambda s_: s_['lo'])
+        plans.append(mk(-1, 'Retest of the sell-imbalance stack', z['lo'], z['hi'] + 0.3 * atr, z['lo'] - 1.6 * max((z['hi'] + 0.3 * atr) - z['lo'], 0.5 * atr), z['lo'] - 3.0 * max((z['hi'] + 0.3 * atr) - z['lo'], 0.5 * atr), ctrl == 'SELLERS' and abs(last - z['lo']) <= 0.5 * atr,
+                        'SELL LIMIT at %.2f (bottom of the stack)' % z['lo'], 'Needs sell delta to return on the retest (negative delta, no new buy stack). A close above %.2f means the zone failed.' % z['hi'], atr))
+    if plans:
+        C.append({'title': 'Entry / SL / TP', 'text': '; '.join('%s %s - entry %.2f, SL %.2f, TP1 %.2f (%.1fR), TP2 %.2f (%.1fR)%s' % (p['side'], p['label'], p['entry'], p['sl'], p['tp1'], p['rr1'], p['tp2'], p['rr2'], ' [ACTIVE]' if p['active'] else ' [conditional]') for p in plans) + '.'})
+    else:
+        C.append({'title': 'Entry / SL / TP', 'text': 'No imbalance-stack retest is set up (no qualifying stack on the right side of price). Wait for a stacked imbalance to form and for price to return to it.'})
+    C.append({'title': 'How accurate is this?', 'text': 'A true footprint needs tick data with the side of each trade. This feed only gives candles, so each bar\'s volume is spread over the prices it traded (%s), with buying weighted toward the high and selling toward the low, and the buy/sell split taken from where the candle closed. The pattern of imbalances, delta and heavy cells is a model of the auction, not a record of it - use it for context and levels, and confirm on a real order-flow platform before relying on exact cell numbers. Educational model, not financial advice.' % detail})
+    return {'tf': tf, 'source': src, 'tz': 'IST' if tv.startswith(('NSE:', 'BSE:')) else 'UTC', 'bars': bars, 'base': round(base, 6), 'tick': tick, 'nlev': nlev, 'detail': detail, 'approx': True,
+            'profile': [round(x) for x in prof], 'pocP': price(poc_i), 'valP': round(base + va_lo * tick, 4), 'vahP': round(base + (va_hi + 1) * tick, 4), 'cvd': cvd, 'stacks': stacks[-12:],
+            'control': ctrl, 'totDelta': tot_d, 'totVol': tot_v, 'last': round(last, 4), 'plans': plans, 'comments': C}
+
+@app.route('/api/dashboard/footprint', methods=['GET'])
+@login_required
+def dashboard_footprint():
+    import re as _re
+    tv = (request.args.get('tv') or '').strip().upper()
+    tf = (request.args.get('tf') or '5m').strip().lower()
+    if not _re.fullmatch(_DASH_TV_SYM_RE, tv) or tf not in _FP_SUB:
+        return jsonify({'success': False, 'error': 'Run Analyse first'}), 400
+    try:
+        r = _dash_footprint(tv, tf)
+    except Exception as e:
+        return jsonify({'success': False, 'error': 'Footprint failed: ' + str(e)[:200]}), 500
+    if r.get('error'):
+        return jsonify({'success': False, 'error': r['error']}), 502
+    r.update({'success': True, 'tvSymbol': tv})
+    return jsonify(r)
+
+# --- Symbol tab: Gamma Blast. Expiry-week "zero-to-hero" analysis: how explosively OTM option premiums can reprice, and what would trigger it. ---
+_GB_WEEKLY = {'NIFTY': 1, 'SENSEX': 3}    # weekday of the weekly expiry (Mon=0): Nifty Tuesday, Sensex Thursday
+
+def _gb_expiry(base):
+    from datetime import timedelta as _td
+    now = _tg_now_ist().replace(tzinfo=None)
+    wd = _GB_WEEKLY.get(base)
+    if wd is None:
+        e, _d = _arb_monthly_expiry()
+        return e.strftime('%Y-%m-%d')
+    add = (wd - now.weekday()) % 7
+    if add == 0 and (now.hour, now.minute) >= (15, 30):
+        add = 7
+    return (now + _td(days=add)).strftime('%Y-%m-%d')
+
+def _gb_need_move(spot, strike, iv, t, typ, target, up):
+    """Smallest favourable underlying level at which the option is worth `target`, at vol iv and time t (years). None if not reached within 8%."""
+    lo, hi = (spot, spot * 1.08) if up else (spot * 0.92, spot)
+    f = lambda sp: _bs_price(sp, strike, iv, t, typ)
+    if (f(hi) if up else f(lo)) < target:
+        return None
+    for _ in range(40):
+        mid = (lo + hi) / 2.0
+        if up:
+            if f(mid) >= target: hi = mid
+            else: lo = mid
+        else:
+            if f(mid) >= target: lo = mid
+            else: hi = mid
+    return hi if up else lo
+
+def _dash_gammablast(tv):
+    base, opt_exch = _oc_underlying(tv)
+    if not base:
+        return {'error': 'Gamma Blast works for NSE/BSE F&O symbols (indices and F&O stocks), not for %s.' % tv}
+    c5 = _dash_candles(tv, '5m') or []; d1 = _dash_candles(tv, '1d') or []; h1 = _dash_candles(tv, '1h') or []; c15 = _dash_candles(tv, '15m') or []
+    if len(c5) < 40 or len(d1) < 30 or len(h1) < 30:
+        return {'error': 'Not enough candles for ' + tv}
+    spot = c5[-1]['close']
+    try:
+        ch = _oc_load(tv, 0)
+    except Exception as e:
+        ch = {'error': str(e)}
+    live = bool(ch) and not ch.get('error')
+    rv = _ob_rv(d1)
+    vix = None
+    if base in _OB_VIX_BASES:
+        try:
+            vc = [c['close'] for c in (_dash_candles('NSE:INDIAVIX', '1d') or []) if c['close'] > 0]
+            vix = vc[-1] if vc else None
+        except Exception:
+            vix = None
+    if live:
+        spot = ch['spot'] or spot
+        expiry = ch['expiry']; rows = sorted(ch['rows'], key=lambda r: r['strike'])
+        atm_iv = _ob_atm_iv(rows, spot)
+        lot = ch.get('lot') or _GX_LOTS.get(base, 1)
+    else:
+        expiry = _gb_expiry(base)
+        atm_iv = vix if vix else ((rv * 1.1) if rv else None)
+        if not atm_iv:
+            return {'error': 'No option chain and no volatility estimate available for ' + tv}
+        lot = _GX_LOTS.get(base, 1)
+        dte0 = _oc_dte(expiry)
+        step = _OB_STEPS.get(base) or max(_vp_nice(spot * 0.01), 0.05)
+        a0 = round(spot / step) * step
+        rows = []
+        for j in range(-12, 13):
+            k = a0 + j * step
+            if k <= 0:
+                continue
+            m = (k - spot) / spot * 100.0
+            iv = max(atm_iv - 0.35 * m + 0.05 * m * m, 5.0)
+            rows.append({'strike': k, 'ceOI': 0, 'peOI': 0, 'ceIV': iv, 'peIV': iv,
+                         'ceLTP': round(_bs_price(spot, k, iv / 100.0, dte0 / 365.0, 'CE'), 2), 'peLTP': round(_bs_price(spot, k, iv / 100.0, dte0 / 365.0, 'PE'), 2)})
+    dte = _oc_dte(expiry)
+    hrs = dte * 24.0
+    step = min(rows[j + 1]['strike'] - rows[j]['strike'] for j in range(len(rows) - 1))
+    ai = min(range(len(rows)), key=lambda j: abs(rows[j]['strike'] - spot))
+    r2 = lambda v: round(v, 2)
+    exp_day = spot * atm_iv / 100.0 / math.sqrt(252.0)
+    exp_exp = spot * atm_iv / 100.0 * math.sqrt(dte / 365.0)
+    # ---- gamma profile ----
+    prof = []
+    for j in range(max(0, ai - 8), min(len(rows), ai + 9)):
+        r_ = rows[j]; iv = ((r_.get('ceIV') or atm_iv) + (r_.get('peIV') or atm_iv)) / 2.0
+        g = _gx_gamma(spot, r_['strike'], iv, dte)
+        prof.append({'strike': r_['strike'], 'gamma': g * spot * 0.01, 'iv': round(iv, 1)})
+    gmax = max((p['gamma'] for p in prof), default=0.0)
+    g_atm = _gx_gamma(spot, rows[ai]['strike'], atm_iv, dte) * spot * 0.01
+    g_early = _gx_gamma(spot, rows[ai]['strike'], atm_iv, dte + 4.0) * spot * 0.01
+    amp = g_atm / g_early if g_early > 0 else 1.0
+    # ---- blast table: OTM strikes repriced after a fast move ----
+    t2 = max(dte - 1.0 / 24.0, 0.004) / 365.0
+    moves = (0.5, 1.0, 1.5, 2.0)
+    tbl = []
+    for typ, sg in (('CE', 1), ('PE', -1)):
+        for n_ in range(1, 5):
+            j = ai + sg * n_
+            if not (0 <= j < len(rows)):
+                continue
+            r_ = rows[j]; K = r_['strike']
+            iv = (r_.get('ceIV') if typ == 'CE' else r_.get('peIV')) or atm_iv
+            prem = r_.get('ceLTP' if typ == 'CE' else 'peLTP') or _bs_price(spot, K, iv / 100.0, dte / 365.0, typ)
+            if prem <= 0:
+                continue
+            mult = {}
+            for m in moves:
+                sp2 = spot * (1 + sg * m / 100.0)
+                mult[str(m)] = round(_bs_price(sp2, K, iv / 100.0, t2, typ) / prem, 2)
+            n2_ = _gb_need_move(spot, K, iv / 100.0, t2, typ, 2.0 * prem, sg > 0)
+            n3_ = _gb_need_move(spot, K, iv / 100.0, t2, typ, 3.0 * prem, sg > 0)
+            tbl.append({'type': typ, 'strike': K, 'otm': n_, 'prem': round(prem, 2), 'iv': round(iv, 1), 'delta': round(_bs_delta(spot, K, iv, dte, typ), 3),
+                        'gamma': round(_gx_gamma(spot, K, iv, dte) * spot * 0.01, 5), 'mult': mult, 'lvl2x': r2(n2_) if n2_ else None, 'lvl3x': r2(n3_) if n3_ else None,
+                        'pct2x': round(abs(n2_ - spot) / spot * 100, 2) if n2_ else None, 'pct3x': round(abs(n3_ - spot) / spot * 100, 2) if n3_ else None, 'costLot': round(prem * lot) if lot else None})
+    # ---- today's behaviour and trigger levels ----
+    dfn = _vf_dayfn(tv)
+    sess, _m = _vf_sessions(c5, dfn)
+    today = sess[-1]['bars']
+    ib_b, t0 = _ivb_ib(today)
+    ibh = max(c['high'] for c in ib_b); ibl = min(c['low'] for c in ib_b)
+    day_hi = max(c['high'] for c in today); day_lo = min(c['low'] for c in today)
+    range_used = (day_hi - day_lo) / exp_day if exp_day else 0.0
+    pdh, pdl = (d1[-2]['high'], d1[-2]['low']) if len(d1) >= 2 else (day_hi, day_lo)
+    ranges5 = [(c['high'] - c['low']) for c in d1[-6:-1]]
+    avg5 = sum(ranges5) / len(ranges5) if ranges5 else exp_day
+    real_ratio = avg5 / exp_day if exp_day else 1.0
+    oi_up = oi_dn = None
+    if live:
+        cands_c = [(r_['ceOI'], r_['strike']) for r_ in rows if r_.get('ceOI') and r_['strike'] > spot]
+        cands_p = [(r_['peOI'], r_['strike']) for r_ in rows if r_.get('peOI') and r_['strike'] < spot]
+        oi_up = max(cands_c)[1] if cands_c else None; oi_dn = max(cands_p)[1] if cands_p else None
+    above = [x for x in (ibh, pdh, oi_up) if x and x > spot]; below = [x for x in (ibl, pdl, oi_dn) if x and x < spot]
+    trig_up = min(above) if above else spot + 0.6 * exp_day * 0.5
+    trig_dn = max(below) if below else spot - 0.6 * exp_day * 0.5
+    t15, t1h, t1d = (_sc_trend(c15) if c15 else 0), _sc_trend(h1), _sc_trend(d1)
+    lean = 0.25 * t15 + 0.40 * t1h + 0.35 * t1d
+    lean_side = 'CE' if lean > 0.15 else ('PE' if lean < -0.15 else None)
+    # ---- blast score ----
+    F = []
+    def fadd(name, s, w, why):
+        F.append({'name': name, 'score': round(_ob_clamp(s, 0, 1), 2), 'w': w, 'why': why})
+    fadd('Time to expiry (gamma peaks as expiry nears)', 1.0 if dte <= 0.5 else (0.85 if dte <= 1.0 else (0.55 if dte <= 2.0 else (0.3 if dte <= 4.0 else 0.08))), 1.8,
+         '%.1f days (%.0f hours) to expiry %s; ATM gamma is %.1fx what it was 4 days earlier' % (dte, hrs, expiry, amp))
+    best_m = max((t_['mult']['1.0'] for t_ in tbl), default=1.0)
+    fadd('Premium leverage (OTM repricing on a 1% move)', 1.0 if best_m >= 3.0 else (0.7 if best_m >= 2.0 else (0.4 if best_m >= 1.5 else 0.15)), 1.5, 'best OTM contract multiplies %.1fx if the index moves 1%% in about an hour' % best_m)
+    fadd('Stored energy (day range used so far)', 1.0 if range_used < 0.4 else (0.6 if range_used < 0.8 else (0.3 if range_used < 1.2 else 0.1)), 1.2,
+         'today\'s range is %.0f%% of the implied daily move (%.2f) - %s' % (range_used * 100, exp_day, 'coiled, room to expand' if range_used < 0.8 else 'much of the move already happened'))
+    fadd('Realised vs implied movement', 1.0 if real_ratio >= 1.2 else (0.7 if real_ratio >= 0.95 else (0.4 if real_ratio >= 0.7 else 0.15)), 1.0,
+         'last 5 daily ranges average %.2fx the implied daily move - options are %s' % (real_ratio, 'underpricing recent movement' if real_ratio >= 1.0 else 'pricing more movement than the market has delivered'))
+    dist = min(abs(spot - trig_up), abs(spot - trig_dn)) / spot * 100.0
+    fadd('Distance to a trigger level', 1.0 if dist <= 0.15 else (0.7 if dist <= 0.3 else (0.4 if dist <= 0.6 else 0.15)), 1.0,
+         'nearest trigger is %.2f%% away (up %.2f, down %.2f)' % (dist, trig_up, trig_dn))
+    fadd('Directional lean (trend alignment)', min(1.0, abs(lean) / 0.6), 0.8, '15m %s, 1h %s, 1d %s' % tuple({1: 'up', -1: 'down', 0: 'flat'}[x] for x in (t15, t1h, t1d)))
+    wsum = sum(f_['w'] for f_ in F)
+    score = round(100.0 * sum(f_['score'] * f_['w'] for f_ in F) / wsum)
+    if dte > 4.5:
+        phase = 'NOT EXPIRY WEEK'
+    elif range_used >= 1.3 and (spot > ibh or spot < ibl):
+        phase = 'BLAST UNDER WAY / SPENT'
+    elif score >= 65:
+        phase = 'PRE-BLAST (conditions favourable)'
+    elif score >= 50:
+        phase = 'WATCH'
+    else:
+        phase = 'LOW BLAST RISK'
+    grade = 'HIGH' if score >= 70 else ('MODERATE' if score >= 50 else 'LOW')
+    # ---- plans (conditional breakouts; premium repriced at the trigger) ----
+    plans = []
+    for typ, trig, sg in (('CE', trig_up, 1), ('PE', trig_dn, -1)):
+        best_ = None
+        near_rows = sorted([r_ for r_ in rows if (r_['strike'] >= trig if sg > 0 else r_['strike'] <= trig)], key=lambda r_: abs(r_['strike'] - trig))[:3]
+        for r_ in near_rows:
+            K = r_['strike']; iv = ((r_.get('ceIV') if typ == 'CE' else r_.get('peIV')) or atm_iv) / 100.0
+            ent = _bs_price(trig, K, iv, dte / 365.0, typ)
+            if ent < max(2.0, 0.0002 * spot):
+                continue
+            m1 = _bs_price(trig * (1 + sg * 0.01), K, iv, t2, typ) / ent
+            if best_ is None or m1 > best_[0]:
+                best_ = (m1, K, iv, ent)
+        if not best_:
+            continue
+        m1, K, iv, ent = best_
+        l2 = _gb_need_move(trig, K, iv, t2, typ, 2.0 * ent, sg > 0); l3 = _gb_need_move(trig, K, iv, t2, typ, 3.5 * ent, sg > 0)
+        plans.append({'type': typ, 'strike': K, 'expiry': expiry, 'trigger': r2(trig), 'entry': r2(ent), 'sl': r2(ent * 0.5), 'tp1': r2(ent * 2.0), 'tp2': r2(ent * 3.5), 'tp1Under': r2(l2) if l2 else None, 'tp2Under': r2(l3) if l3 else None,
+                      'mult1pct': round(m1, 2), 'invalidation': r2(trig - sg * 0.25 * exp_day), 'costLot': round(ent * lot) if lot else None, 'maxLossLot': round(ent * 0.5 * lot) if lot else None, 'lean': lean_side == typ, 'lot': lot})
+    # ---- commentary ----
+    C = []
+    C.append({'title': 'Verdict', 'text': '%s blast potential (%d/100) - %s. %s expires %s (%.1f days); implied move to expiry +/- %.0f points (%.2f%%), implied daily move %.0f points. %s' % (
+        grade, score, phase, base, expiry, dte, exp_exp, exp_exp / spot * 100, exp_day,
+        ('Trend lean is %s.' % ('up (calls)' if lean_side == 'CE' else 'down (puts)')) if lean_side else 'There is no clear trend lean, so a blast could go either way - the plans below are conditional on the breakout side.')})
+    C.append({'title': 'What a gamma blast is', 'text': 'Near expiry an option\'s gamma - how fast its delta changes - becomes very large for strikes near the money. A sudden index move then turns cheap out-of-the-money options into in-the-money ones within minutes, so their premium can multiply 3x-10x ("zero to hero"), while if the move does not come the same options decay to nothing. Dealers hedging that fast-changing delta can also amplify the move when they are short gamma (below the gamma flip).'})
+    C.append({'title': 'Gamma today', 'text': 'ATM gamma per 1%% move is %.4f (delta changes by that much if the index moves 1%%), %.1fx its level 4 days before expiry. %s' % (g_atm, amp, 'Gamma is concentrated within a few strikes of spot - the highest-leverage zone is the first 1-3 OTM strikes.' if dte <= 2 else 'It is still early in the cycle: gamma is spread over many strikes and the explosive reprice needs a much bigger move; blast conditions build as expiry approaches.')})
+    C.append({'title': 'Stored energy', 'text': 'Today\'s range so far is %.0f points (%.0f%% of the implied daily move). First-hour range %.2f-%.2f; previous-day range %.2f-%.2f. %s' % (
+        day_hi - day_lo, range_used * 100, ibl, ibh, pdl, pdh, 'A tight range with expiry close means energy is stored - a break of the first-hour or previous-day edge is the usual trigger.' if range_used < 0.8 else 'The market has already used most of its expected range, so a second leg needs fresh volume and a clean level break.')})
+    if live:
+        C.append({'title': 'Option-chain walls', 'text': 'Largest call OI above spot at %s (resistance - a break can force call writers to cover) and largest put OI below at %s (support).' % (oi_up or 'n/a', oi_dn or 'n/a')})
+    else:
+        C.append({'title': 'Option-chain data', 'text': 'No live option chain was reachable, so premiums are theoretical (Black-Scholes at an ATM IV of %.1f%%%s, assumed expiry %s) and open-interest walls and the gamma flip are not available. Use the strikes as a guide and check live quotes before trading.' % (atm_iv, ' from India VIX' if vix else ' from realised volatility', expiry)})
+    if plans:
+        C.append({'title': 'How to trade it', 'text': 'Lottery-style, sized so that a total loss is affordable. ' + ' '.join('Buy %s %d %s on a 5m close %s %.2f: expected premium about %.2f, stop %.2f (-50%%), TP1 %.2f (2x, index near %s), TP2 %.2f (3.5x, index near %s) - a 1%% move from the trigger multiplies it %.1fx.' % (
+            base, p_['strike'], p_['type'], 'above' if p_['type'] == 'CE' else 'below', p_['trigger'], p_['entry'], p_['sl'], p_['tp1'], p_['tp1Under'] or 'n/a', p_['tp2'], p_['tp2Under'] or 'n/a', p_['mult1pct']) for p_ in plans) +
+            ' Exit early if the index closes back inside the trigger, take half at 2x and let the rest run. Gamma blasts are rare and most attempts expire worthless - never average down and risk only what you can lose entirely.'})
+    C.append({'title': 'Risks', 'text': 'Premium decays fast on expiry day (theta), bid-ask spreads widen, and implied volatility can collapse after a move. Black-Scholes targets hold IV constant and ignore skew and spreads. Exchange expiry-day rules and margin can change. Educational model, not financial advice.'})
+    strikes = [{'strike': p['strike'], 'gamma': round(p['gamma'], 5)} for p in prof]
+    return {'base': base, 'expiry': expiry, 'dte': round(dte, 2), 'spot': r2(spot), 'atmIV': round(atm_iv, 1), 'live': live, 'lot': lot, 'score': score, 'grade': grade, 'phase': phase, 'lean': lean_side,
+            'expDay': r2(exp_day), 'expExpiry': r2(exp_exp), 'ampGamma': round(amp, 2), 'gAtm': round(g_atm, 5), 'rangeUsed': round(range_used, 2), 'realRatio': round(real_ratio, 2),
+            'trigUp': r2(trig_up), 'trigDn': r2(trig_dn), 'ibh': r2(ibh), 'ibl': r2(ibl), 'pdh': r2(pdh), 'pdl': r2(pdl), 'oiUp': oi_up, 'oiDn': oi_dn,
+            'factors': F, 'strikes': strikes, 'table': tbl, 'moves': list(moves), 'plans': plans, 'comments': C}
+
+@app.route('/api/dashboard/gammablast', methods=['GET'])
+@login_required
+def dashboard_gammablast():
+    import re as _re
+    tv = (request.args.get('tv') or '').strip().upper()
+    if not _re.fullmatch(_DASH_TV_SYM_RE, tv):
+        return jsonify({'success': False, 'error': 'Run Analyse first'}), 400
+    try:
+        r = _dash_gammablast(tv)
+    except Exception as e:
+        return jsonify({'success': False, 'error': 'Gamma Blast analysis failed: ' + str(e)[:200]}), 500
+    if r.get('error'):
+        return jsonify({'success': False, 'error': r['error']}), 502
+    r.update({'success': True, 'tvSymbol': tv})
+    return jsonify(r)
+
 # --- Symbol tab: Trade plan — fuses Overall (timeframes+DSSE+quant+predictive), Identify
 # algorithm, Sentiment and Order flow into one actionable plan (deterministic, no Claude). ---
 def _dash_tradeplan(tv, overall=None, algo=None, sent=None, flow=None):
@@ -30918,6 +31330,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <button class="mv-analyse-btn" id="mvObBtn" type="button">Options buying</button>
             <button class="mv-analyse-btn" id="mvVpBtn" type="button">Volume-Price</button>
             <button class="mv-analyse-btn" id="mvIvbBtn" type="button" title="Initial Balance (first-hour range) chart and analysis">IVB</button>
+            <span style="display:inline-flex;gap:4px;align-items:center"><button class="mv-analyse-btn" id="mvFpBtn" type="button">Footprint</button>
+              <select id="mvFpTf" title="Footprint bar size" style="padding:6px 8px;border:1px solid #e6e1d6;border-radius:8px;font-size:12px"><option value="5m">5m</option><option value="1m">1m</option><option value="15m">15m</option><option value="1h">1h</option></select></span>
+            <button class="mv-analyse-btn" id="mvGbBtn" type="button" title="Expiry-week gamma blast analysis (NSE/BSE F&amp;O symbols)">Gamma Blast</button>
             <span style="display:inline-flex;gap:4px;align-items:center"><button class="mv-analyse-btn" id="mvOfcBtn" type="button">Orderflow chart</button>
               <select id="mvOfcTf" title="Chart timeframe" style="padding:6px 8px;border:1px solid #e6e1d6;border-radius:8px;font-size:12px"><option value="5m">5m</option><option value="15m">15m</option><option value="30m">30m</option><option value="1h">1h</option><option value="1d">1d</option></select></span>
             <button class="mv-analyse-btn" id="mvMmBtn" type="button">Multi Model</button>
@@ -30959,6 +31374,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <div id="mvObOut" style="margin-top:12px"></div>
           <div id="mvVpOut" style="margin-top:12px"></div>
           <div id="mvIvbOut" style="margin-top:12px"></div>
+          <div id="mvFpOut" style="margin-top:12px"></div>
+          <div id="mvGbOut" style="margin-top:12px"></div>
           <div id="mvOfcOut" style="margin-top:12px"></div>
           <div id="mvMmOut" style="margin-top:12px"></div>
           <div id="mvMm5Out" style="margin-top:12px"></div>
@@ -31209,7 +31626,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       body.innerHTML = '<div class="mv-unavail">Analysing…</div>';
       if (free) {
         curTv = null; curPlan = null;
-        ['mvSymbolActions', 'mvQuantOut', 'mvPredOut', 'mvOverallOut', 'mvAlgoOut', 'mvSentOut', 'mvFlowOut', 'mvPlanOut', 'mvBtOut', 'mvSrOut', 'mvRsOut', 'mvMcOut', 'mvVfOut', 'mvSeOut', 'mvPaOut', 'mvGpOut', 'mvGsOut', 'mvOcOut', 'mvEvOut', 'mvIvOut', 'mvOfOut', 'mvMfOut', 'mvGxOut', 'mvObOut', 'mvVpOut', 'mvMmOut', 'mvOfcOut', 'mvIvbOut', 'mvMpOut', 'mvArOut', 'mvScOut', 'mvHfOut', 'mvPsOut', 'mvPdfMsg'].forEach(function(id) { var e = document.getElementById(id); if (e) { e.style.display = id === 'mvSymbolActions' ? 'none' : ''; if (id !== 'mvSymbolActions') e.innerHTML = ''; } });
+        ['mvSymbolActions', 'mvQuantOut', 'mvPredOut', 'mvOverallOut', 'mvAlgoOut', 'mvSentOut', 'mvFlowOut', 'mvPlanOut', 'mvBtOut', 'mvSrOut', 'mvRsOut', 'mvMcOut', 'mvVfOut', 'mvSeOut', 'mvPaOut', 'mvGpOut', 'mvGsOut', 'mvOcOut', 'mvEvOut', 'mvIvOut', 'mvOfOut', 'mvMfOut', 'mvGxOut', 'mvObOut', 'mvVpOut', 'mvMmOut', 'mvOfcOut', 'mvIvbOut', 'mvFpOut', 'mvGbOut', 'mvMpOut', 'mvArOut', 'mvScOut', 'mvHfOut', 'mvPsOut', 'mvPdfMsg'].forEach(function(id) { var e = document.getElementById(id); if (e) { e.style.display = id === 'mvSymbolActions' ? 'none' : ''; if (id !== 'mvSymbolActions') e.innerHTML = ''; } });
       }
       resultCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       if (btn) btn.disabled = true;
@@ -32109,6 +32526,87 @@ HTML_PAGE = r"""<!DOCTYPE html>
       if (d.plans && d.plans.length) h += '<div class="mv-lbl" style="margin:12px 0 2px">IB TRADE PLANS</div>' + planCards(d.plans);
       return h + '<div style="margin-top:10px">' + commentsHtml(d.comments) + '</div>';
     }
+    function renderFp(d) {
+      var B = d.bars, nb = B.length, NL = d.nlev, tick = d.tick, base = d.base;
+      var colW = 62, rowH = 17, ml = 74, top = 12, prW = 90, ph = NL * rowH, foot = 64;
+      var W = ml + nb * colW + prW + 130, H = top + ph + foot + 24;
+      var cmax = 1; B.forEach(function(b) { Object.keys(b.cells).forEach(function(k) { var c = b.cells[k], v = c[0] + c[1]; if (v > cmax) cmax = v; }); });
+      var fmtN = function(v) { return v >= 10000 ? Math.round(v / 1000) + 'k' : (v >= 1000 ? (v / 1000).toFixed(1) + 'k' : String(v)); };
+      var dec = tick >= 1 ? 0 : (tick >= 0.1 ? 1 : (tick >= 0.01 ? 2 : 4));
+      var ry = function(k) { return top + (NL - 1 - k) * rowH; };
+      var pyp = function(p) { return top + (NL - (p - base) / tick) * rowH; };
+      var s = '<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:' + W + 'px;max-width:none;height:auto;background:#fff;font-family:inherit">';
+      for (var k = 0; k < NL; k++) s += '<text x="' + (ml - 6) + '" y="' + (ry(k) + rowH * 0.72) + '" font-size="9.5" fill="#8a8474" text-anchor="end">' + (base + k * tick).toFixed(dec) + '</text><line x1="' + ml + '" x2="' + (ml + nb * colW) + '" y1="' + ry(k) + '" y2="' + ry(k) + '" stroke="#f3f0e8"/>';
+      B.forEach(function(b, j) {
+        var x0 = ml + j * colW, up = b.c >= b.o, cc = up ? '#1a7f4b' : '#c0392b';
+        Object.keys(b.cells).forEach(function(kk) {
+          var k2 = parseInt(kk, 10), c = b.cells[kk], tot = c[0] + c[1], y = ry(k2);
+          var bi = b.imb.some(function(q) { return q[0] === k2 && q[1] === 'B'; }), si = b.imb.some(function(q) { return q[0] === k2 && q[1] === 'S'; });
+          s += '<rect x="' + (x0 + 8) + '" y="' + y + '" width="' + (colW - 10) + '" height="' + (rowH - 1) + '" fill="#2f5fb3" opacity="' + (0.04 + 0.30 * tot / cmax).toFixed(3) + '"/>';
+          if (bi) s += '<rect x="' + (x0 + 8 + (colW - 10) / 2) + '" y="' + y + '" width="' + ((colW - 10) / 2) + '" height="' + (rowH - 1) + '" fill="#1a7f4b" opacity="0.28"/>';
+          if (si) s += '<rect x="' + (x0 + 8) + '" y="' + y + '" width="' + ((colW - 10) / 2) + '" height="' + (rowH - 1) + '" fill="#c0392b" opacity="0.28"/>';
+          if (k2 === b.poc) s += '<rect x="' + (x0 + 8) + '" y="' + y + '" width="' + (colW - 10) + '" height="' + (rowH - 1) + '" fill="none" stroke="#e08a1e" stroke-width="1.6"/>';
+          s += '<text x="' + (x0 + 8 + (colW - 10) / 2 - 3) + '" y="' + (y + rowH * 0.72) + '" font-size="8.5" text-anchor="end" fill="' + (si ? '#c0392b' : '#4a463b') + '" font-weight="' + (si ? 700 : 400) + '">' + fmtN(c[0]) + '</text>' +
+            '<text x="' + (x0 + 8 + (colW - 10) / 2 + 3) + '" y="' + (y + rowH * 0.72) + '" font-size="8.5" fill="' + (bi ? '#1a7f4b' : '#4a463b') + '" font-weight="' + (bi ? 700 : 400) + '">' + fmtN(c[1]) + '</text>';
+        });
+        // candle on the left edge of the column
+        var cx = x0 + 3;
+        s += '<line x1="' + cx + '" x2="' + cx + '" y1="' + pyp(b.h) + '" y2="' + pyp(b.l) + '" stroke="' + cc + '"/><rect x="' + (cx - 2) + '" y="' + Math.min(pyp(b.o), pyp(b.c)) + '" width="4" height="' + Math.max(1, Math.abs(pyp(b.c) - pyp(b.o))) + '" fill="' + cc + '"/>';
+        var fy = top + ph + 14;
+        s += '<text x="' + (x0 + colW / 2 + 3) + '" y="' + fy + '" font-size="10" font-weight="700" text-anchor="middle" fill="' + (b.d >= 0 ? '#1a7f4b' : '#c0392b') + '">' + (b.d >= 0 ? '+' : '') + fmtN(Math.abs(b.d) >= 1000 ? b.d : b.d) + '</text>' +
+          '<text x="' + (x0 + colW / 2 + 3) + '" y="' + (fy + 15) + '" font-size="10" text-anchor="middle" fill="#4a463b">' + fmtN(b.v) + '</text>' +
+          '<text x="' + (x0 + colW / 2 + 3) + '" y="' + (fy + 33) + '" font-size="9.5" text-anchor="middle" fill="#8a8474">' + (function(t) { var q = new Date(t * 1000), p2 = function(x) { return (x < 10 ? '0' : '') + x; }; return (d.tf === '1h' ? q.getUTCDate() + ' ' : '') + p2(q.getUTCHours()) + ':' + p2(q.getUTCMinutes()); })(b.t) + '</text>';
+      });
+      // stacked imbalance outlines
+      (d.stacks || []).forEach(function(z) {
+        var x0 = ml + z.bar * colW, yt = pyp(z.hi), yb = pyp(z.lo);
+        s += '<rect x="' + (x0 + 6) + '" y="' + yt + '" width="' + (colW - 6) + '" height="' + (yb - yt) + '" fill="none" stroke="' + (z.side === 'B' ? '#1a7f4b' : '#c0392b') + '" stroke-width="2" stroke-dasharray="3 2"/>';
+      });
+      var W2 = ml + nb * colW;
+      var hl = function(p, col, dash, lbl) { return '<line x1="' + ml + '" x2="' + W2 + '" y1="' + pyp(p) + '" y2="' + pyp(p) + '" stroke="' + col + '" stroke-width="1.2"' + (dash ? ' stroke-dasharray="' + dash + '"' : '') + ' opacity="0.8"/><text x="' + (W2 + prW + 4) + '" y="' + (pyp(p) + 3) + '" font-size="10" font-weight="700" fill="' + col + '">' + lbl + ' ' + p.toFixed(dec) + '</text>'; };
+      s += hl(d.pocP, '#e08a1e', '', 'POC') + hl(d.vahP, '#3b6fc4', '6 3', 'VAH') + hl(d.valP, '#3b6fc4', '6 3', 'VAL') + hl(d.last, '#1d1b16', '1 2', 'LAST');
+      // window volume profile
+      var pm = Math.max.apply(null, d.profile) || 1;
+      d.profile.forEach(function(v, k) { s += '<rect x="' + (W2 + 4) + '" y="' + ry(k) + '" width="' + (v / pm * (prW - 8)) + '" height="' + (rowH - 2) + '" fill="' + (Math.abs((base + (k + 0.5) * tick) - d.pocP) <= tick * 0.51 ? '#e08a1e' : '#9fb7e0') + '" opacity="0.85"/>'; });
+      s += '<text x="' + (ml - 6) + '" y="' + (top + ph + 14) + '" font-size="10" font-weight="700" text-anchor="end" fill="#5b5648">Delta</text><text x="' + (ml - 6) + '" y="' + (top + ph + 29) + '" font-size="10" text-anchor="end" fill="#5b5648">Volume</text><text x="' + (ml - 6) + '" y="' + (top + ph + 47) + '" font-size="9.5" text-anchor="end" fill="#8a8474">Time</text></svg>';
+      var cc = d.control === 'BUYERS' ? '#1a7f4b' : (d.control === 'SELLERS' ? '#c0392b' : '#8a8474');
+      var h = '<div class="mv-lbl" style="margin-bottom:6px">FOOTPRINT — ' + esc(d.tvSymbol) + ' · ' + esc(d.tf.toUpperCase()) + ' <span style="color:#8a8474;font-weight:400">(last ' + nb + ' bars, price step ' + tick + (d.source !== d.tvSymbol ? ', volume from ' + esc(d.source) : '') + ', times ' + d.tz + ')</span></div>' +
+        '<div style="font-size:19px;font-weight:700;color:' + cc + '">' + esc(d.control) + ' IN CONTROL <span style="font-size:12px;font-weight:400;color:#5b5648">· net delta ' + (d.totDelta >= 0 ? '+' : '') + d.totDelta.toLocaleString() + ' on ' + d.totVol.toLocaleString() + ' volume</span></div>' +
+        '<div style="font-size:11.5px;color:#b8651b;margin:4px 0">⚠ Estimated footprint: ' + esc(d.detail) + ' — candles carry no bid/ask data, so cell numbers are a model, not recorded trades.</div>' +
+        '<div style="overflow:auto;max-height:760px;border:1px solid #e6e1d6;border-radius:8px">' + s + '</div>' +
+        '<div style="font-size:11.5px;color:#5b5648;margin-top:6px">Each cell shows <b style="color:#c0392b">sell (bid)</b> × <b style="color:#1a7f4b">buy (ask)</b> volume at that price. Green tint = buy imbalance (ask ≥ 3× the bid one price below), red tint = sell imbalance; dashed boxes = stacked imbalances (3+ in a row); orange outline = the bar\'s point of control. Below each bar: delta, volume, time. Right: volume profile of the window.</div>' +
+        '<div class="mv-sum-row" style="margin:10px 0;grid-template-columns:repeat(auto-fit,minmax(100px,1fr))">' + sbox('NET DELTA', (d.totDelta >= 0 ? '+' : '') + d.totDelta.toLocaleString(), d.totDelta >= 0 ? 'buy' : 'short') + sbox('VOLUME', d.totVol.toLocaleString()) + sbox('POC', n2(d.pocP)) + sbox('VAH', n2(d.vahP)) + sbox('VAL', n2(d.valP)) + sbox('LAST', n2(d.last)) + sbox('STACKED IMBALANCES', (d.stacks || []).length) + '</div>';
+      if (d.plans && d.plans.length) h += '<div class="mv-lbl" style="margin:12px 0 2px">FOOTPRINT TRADE PLANS</div>' + planCards(d.plans);
+      return h + '<div style="margin-top:10px">' + commentsHtml(d.comments) + '</div>';
+    }
+    function renderGb(d) {
+      var gc = d.grade === 'HIGH' ? '#c0392b' : (d.grade === 'MODERATE' ? '#b8651b' : '#8a8474');
+      var st = d.strikes, W = 920, H = 210, ml = 10, mr = 10, top = 14, ph = 150, n = st.length, bw = (W - ml - mr) / n, gm = Math.max.apply(null, st.map(function(x) { return x.gamma; })) || 1;
+      var xs = function(k) { var i0 = 0; for (var i = 0; i < n; i++) if (Math.abs(st[i].strike - k) < Math.abs(st[i0].strike - k)) i0 = i; return ml + (i0 + 0.5) * bw; };
+      var plk = {}; (d.plans || []).forEach(function(p) { plk[p.strike] = p.type; });
+      var s = '<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;height:auto;background:#fff;border:1px solid #e6e1d6;border-radius:8px;font-family:inherit"><text x="' + ml + '" y="11" font-size="10" fill="#8a8474">GAMMA PER 1% MOVE BY STRIKE (nearest expiry ' + esc(d.expiry) + ')</text>';
+      st.forEach(function(x, i) { var h = x.gamma / gm * ph, col = plk[x.strike] ? (plk[x.strike] === 'CE' ? '#1a7f4b' : '#c0392b') : '#9fb7e0'; s += '<rect x="' + (ml + i * bw + 2) + '" y="' + (top + ph - h) + '" width="' + (bw - 4) + '" height="' + h + '" fill="' + col + '" opacity="0.9"/>' + (i % 2 === 0 ? '<text x="' + (ml + (i + 0.5) * bw) + '" y="' + (top + ph + 14) + '" font-size="9" text-anchor="middle" fill="#8a8474">' + x.strike + '</text>' : ''); });
+      var vl = function(p, col, lbl, dash, left, ly) { var x = xs(p); return '<line x1="' + x + '" x2="' + x + '" y1="' + top + '" y2="' + (top + ph) + '" stroke="' + col + '" stroke-width="1.5"' + (dash ? ' stroke-dasharray="4 3"' : '') + '/><text x="' + (left ? x - 3 : x + 3) + '" y="' + (top + ly) + '" font-size="9.5" font-weight="700" text-anchor="' + (left ? 'end' : 'start') + '" fill="' + col + '">' + lbl + '</text>'; };
+      s += vl(d.spot, '#1d1b16', 'SPOT ' + n2(d.spot), false, false, 24) + vl(d.trigUp, '#1a7f4b', 'UP trigger ' + n2(d.trigUp), true, false, 10) + vl(d.trigDn, '#c0392b', 'DOWN trigger ' + n2(d.trigDn), true, true, 10) + '</svg>';
+      var h = '<div class="mv-lbl" style="margin-bottom:6px">GAMMA BLAST — ' + esc(d.tvSymbol) + ' <span style="color:#8a8474;font-weight:400">(' + (d.live ? 'live option chain' : 'theoretical prices - no live chain') + ', expiry ' + esc(d.expiry) + ')</span></div>' +
+        '<div style="font-size:21px;font-weight:700;color:' + gc + '">' + esc(d.grade) + ' BLAST POTENTIAL <span style="font-size:13px;font-weight:400;color:#5b5648">· ' + d.score + '/100 · ' + esc(d.phase) + (d.lean ? ' · lean ' + (d.lean === 'CE' ? 'UP (calls)' : 'DOWN (puts)') : '') + '</span></div>' +
+        '<div class="mv-sum-row" style="margin:8px 0;grid-template-columns:repeat(auto-fit,minmax(105px,1fr))">' + sbox('SPOT', n2(d.spot)) + sbox('DAYS TO EXPIRY', d.dte) + sbox('ATM IV', d.atmIV + '%') + sbox('IMPLIED DAY MOVE', '±' + n2(d.expDay, 0)) + sbox('MOVE TO EXPIRY', '±' + n2(d.expExpiry, 0)) +
+        sbox('ATM GAMMA', d.gAtm + ' <span style="font-size:10px;color:#8a8474">' + d.ampGamma + '× vs 4d ago</span>') + sbox('RANGE USED TODAY', Math.round(d.rangeUsed * 100) + '%') + sbox('REALISED / IMPLIED', d.realRatio + '×') + sbox('TRIGGER UP', n2(d.trigUp), 'buy') + sbox('TRIGGER DOWN', n2(d.trigDn), 'short') + '</div>' + s;
+      h += '<div class="mv-lbl" style="margin:12px 0 3px">BLAST SCORE FACTORS (0 = no, 1 = yes)</div><div class="mv-tf-table-wrap"><table class="mv-tf-table"><thead><tr><th>Factor</th><th>Score</th><th>Weight</th><th>Reading</th></tr></thead><tbody>' +
+        d.factors.map(function(x) { return '<tr><td style="text-align:left">' + esc(x.name) + '</td><td class="' + (x.score >= 0.65 ? 'mv-bias-bull' : (x.score <= 0.3 ? 'mv-bias-bear' : '')) + '"><b>' + x.score + '</b></td><td>' + x.w + '</td><td style="text-align:left;font-size:11px">' + esc(x.why) + '</td></tr>'; }).join('') + '</tbody></table></div>';
+      if (d.plans && d.plans.length) {
+        h += '<div class="mv-lbl" style="margin:12px 0 3px">BLAST PLANS (conditional on a 5m close beyond the trigger)</div>';
+        d.plans.forEach(function(p) {
+          var ce = p.type === 'CE', col = ce ? '#1a7f4b' : '#c0392b';
+          h += '<div style="font-size:13px;margin:8px 0 2px"><b style="color:' + col + '">BUY ' + esc(d.base) + ' ' + p.strike + ' ' + p.type + '</b> (expiry ' + esc(p.expiry) + ')' + (p.lean ? ' <b style="color:' + col + '">· with the trend lean</b>' : '') + ' — on a 5m close ' + (ce ? 'above ' : 'below ') + n2(p.trigger) + '</div>' +
+            '<div class="mv-sum-row" style="margin:4px 0;grid-template-columns:repeat(auto-fit,minmax(105px,1fr))">' + sbox('ENTRY (premium)', n2(p.entry)) + sbox('STOP LOSS', n2(p.sl) + ' <span style="font-size:10px;color:#8a8474">−50%</span>', 'short') + sbox('TP1 (2×)', n2(p.tp1) + (p.tp1Under ? ' <span style="font-size:10px;color:#8a8474">index ' + n2(p.tp1Under, 0) + '</span>' : ''), 'buy') +
+            sbox('TP2 (3.5×)', n2(p.tp2) + (p.tp2Under ? ' <span style="font-size:10px;color:#8a8474">index ' + n2(p.tp2Under, 0) + '</span>' : ''), 'buy') + sbox('1% MOVE =', p.mult1pct + '×') + sbox('COST / LOT', p.costLot != null ? n2(p.costLot, 0) : '—') + sbox('MAX LOSS / LOT', p.maxLossLot != null ? n2(p.maxLossLot, 0) : '—', 'short') + sbox('INVALIDATION', n2(p.invalidation)) + '</div>';
+        });
+      }
+      if (d.table && d.table.length) h += '<div class="mv-lbl" style="margin:12px 0 3px">OTM CONTRACTS — PREMIUM MULTIPLE AFTER A FAST MOVE (≈1 hour, IV held)</div><div class="mv-tf-table-wrap"><table class="mv-tf-table"><thead><tr><th>Contract</th><th>OTM</th><th>Premium</th><th>Delta</th><th>Gamma/1%</th>' + d.moves.map(function(m) { return '<th>×  at ' + m + '%</th>'; }).join('') + '<th>2× needs</th><th>3× needs</th><th>Cost / lot</th></tr></thead><tbody>' +
+        d.table.map(function(x) { return '<tr><td><b>' + x.strike + ' ' + x.type + '</b></td><td>' + x.otm + '</td><td>' + n2(x.prem) + '</td><td>' + (x.delta >= 0 ? '+' : '') + x.delta + '</td><td>' + x.gamma + '</td>' + d.moves.map(function(m) { var v = x.mult[Number(m).toFixed(1)]; return '<td class="' + (v >= 3 ? 'mv-bias-bull' : '') + '"><b>' + v + '×</b></td>'; }).join('') + '<td>' + (x.lvl2x ? n2(x.lvl2x, 0) + ' <span style="font-size:10px;color:#8a8474">' + x.pct2x + '%</span>' : '—') + '</td><td>' + (x.lvl3x ? n2(x.lvl3x, 0) + ' <span style="font-size:10px;color:#8a8474">' + x.pct3x + '%</span>' : '—') + '</td><td>' + (x.costLot != null ? n2(x.costLot, 0) : '—') + '</td></tr>'; }).join('') + '</tbody></table></div>';
+      return h + '<div style="margin-top:10px">' + commentsHtml(d.comments) + '</div>';
+    }
     function renderVp(d) {
       var colr = function(s) { return s === 'LONG BUILDUP' ? 'mv-bias-bull' : (s === 'SHORT BUILDUP' ? 'mv-bias-bear' : ''); };
       var sty = function(s) { return s === 'SHORT COVERING' ? 'color:#1a7f4b' : (s === 'LONG UNWINDING' ? 'color:#c0392b' : ''); };
@@ -32322,20 +32820,20 @@ HTML_PAGE = r"""<!DOCTYPE html>
       if (b) b.addEventListener('click', function() { m5Open('USD'); });
     })();
     function runExtra(kind, btn) {
-      var out = document.getElementById({ quant: 'mvQuantOut', pred: 'mvPredOut', overall: 'mvOverallOut', algo: 'mvAlgoOut', sent: 'mvSentOut', flow: 'mvFlowOut', plan: 'mvPlanOut', bt: 'mvBtOut', sr: 'mvSrOut', rs: 'mvRsOut', mc: 'mvMcOut', vf: 'mvVfOut', se: 'mvSeOut', pa: 'mvPaOut', gp: 'mvGpOut', gs: 'mvGsOut', oc: 'mvOcOut', ev: 'mvEvOut', iv: 'mvIvOut', of: 'mvOfOut', mf: 'mvMfOut', gx: 'mvGxOut', ob: 'mvObOut', vp: 'mvVpOut', ivb: 'mvIvbOut', ofc: 'mvOfcOut', mm: 'mvMmOut', mp: 'mvMpOut', ar: 'mvArOut', sc: 'mvScOut', hf: 'mvHfOut', ps: 'mvPsOut' }[kind]);
+      var out = document.getElementById({ quant: 'mvQuantOut', pred: 'mvPredOut', overall: 'mvOverallOut', algo: 'mvAlgoOut', sent: 'mvSentOut', flow: 'mvFlowOut', plan: 'mvPlanOut', bt: 'mvBtOut', sr: 'mvSrOut', rs: 'mvRsOut', mc: 'mvMcOut', vf: 'mvVfOut', se: 'mvSeOut', pa: 'mvPaOut', gp: 'mvGpOut', gs: 'mvGsOut', oc: 'mvOcOut', ev: 'mvEvOut', iv: 'mvIvOut', of: 'mvOfOut', mf: 'mvMfOut', gx: 'mvGxOut', ob: 'mvObOut', vp: 'mvVpOut', fp: 'mvFpOut', gb: 'mvGbOut', ivb: 'mvIvbOut', ofc: 'mvOfcOut', mm: 'mvMmOut', mp: 'mvMpOut', ar: 'mvArOut', sc: 'mvScOut', hf: 'mvHfOut', ps: 'mvPsOut' }[kind]);
       if (!curTv) { out.innerHTML = '<div class="mv-unavail">Run Analyse first.</div>'; return; }
-      out.innerHTML = '<div class="mv-unavail">' + ({ quant: 'Running quant analysis…', pred: 'Building predictions…', overall: 'Combining all analyses…', algo: 'Identifying the active algorithm…', sent: 'Reading sentiment (ratings, news, volatility)…', flow: 'Analysing order flow…', plan: 'Building the trade plan from every analysis…', bt: 'Replaying the plan over historical candles…', sr: 'Mapping support and resistance…', rs: 'Comparing with benchmarks…', mc: 'Simulating 3,000 price paths…', vf: 'Fitting the volatility model…', se: 'Computing seasonality…', pa: 'Scanning candlestick and chart patterns…', gp: 'Analysing gaps…', gs: 'Simulating delta-hedged straddles…', oc: 'Reading the option chain (OI, IV, max pain)…', ev: 'Building the event calendar…', iv: 'Loading several expiries and building the IV surface…', of: 'Measuring OI build-up and unwinding…', mf: 'Building the volume profile, delta and futures OI flow…', gx: 'Computing dealer gamma exposure by strike…', ob: 'Running every model and ranking calls and puts…', vp: 'Comparing price and volume on 5 timeframes…', ivb: 'Measuring the first-hour range and its breakouts…', ofc: 'Drawing the order-flow chart…', mm: 'Running every model on every timeframe…', mp: 'Scanning sessions for pump-and-dump footprints…', ar: 'Measuring basis, parity, basket gaps and market-making edge…', sc: 'Scanning 5m scalp setups and backtesting them…', hf: 'Measuring micro-structure on 1-minute bars…', ps: 'Sizing the position…' }[kind]) + ' (fetches 5 timeframes, can take ~20s)</div>';
+      out.innerHTML = '<div class="mv-unavail">' + ({ quant: 'Running quant analysis…', pred: 'Building predictions…', overall: 'Combining all analyses…', algo: 'Identifying the active algorithm…', sent: 'Reading sentiment (ratings, news, volatility)…', flow: 'Analysing order flow…', plan: 'Building the trade plan from every analysis…', bt: 'Replaying the plan over historical candles…', sr: 'Mapping support and resistance…', rs: 'Comparing with benchmarks…', mc: 'Simulating 3,000 price paths…', vf: 'Fitting the volatility model…', se: 'Computing seasonality…', pa: 'Scanning candlestick and chart patterns…', gp: 'Analysing gaps…', gs: 'Simulating delta-hedged straddles…', oc: 'Reading the option chain (OI, IV, max pain)…', ev: 'Building the event calendar…', iv: 'Loading several expiries and building the IV surface…', of: 'Measuring OI build-up and unwinding…', mf: 'Building the volume profile, delta and futures OI flow…', gx: 'Computing dealer gamma exposure by strike…', ob: 'Running every model and ranking calls and puts…', vp: 'Comparing price and volume on 5 timeframes…', fp: 'Building the footprint (bid x ask at every price)…', gb: 'Measuring gamma, repricing OTM options and checking triggers…', ivb: 'Measuring the first-hour range and its breakouts…', ofc: 'Drawing the order-flow chart…', mm: 'Running every model on every timeframe…', mp: 'Scanning sessions for pump-and-dump footprints…', ar: 'Measuring basis, parity, basket gaps and market-making edge…', sc: 'Scanning 5m scalp setups and backtesting them…', hf: 'Measuring micro-structure on 1-minute bars…', ps: 'Sizing the position…' }[kind]) + ' (fetches 5 timeframes, can take ~20s)</div>';
       if (kind === 'ps' && !(parseFloat(document.getElementById('mvPsCap').value) > 0)) { out.innerHTML = '<div class="mv-unavail">Enter your trading capital first.</div>'; return; }
       btn.disabled = true;
-      fetch('/api/dashboard/' + ({ quant: 'quant', pred: 'predict', overall: 'overall', algo: 'algo', sent: 'sentiment', flow: 'orderflow', plan: 'tradeplan', bt: 'backtest', sr: 'srmap', rs: 'relstrength', mc: 'mcone', vf: 'volforecast', se: 'seasonality', pa: 'patterns', gp: 'gaps', gs: 'gammascalp', oc: 'optionchain', ev: 'events', iv: 'ivsurface', of: 'oiflow', mf: 'mprofile', gx: 'gex', ob: 'optbuy', vp: 'volprice', ivb: 'ivb', ofc: 'ofchart', mm: 'multimodel', mp: 'manipulation', ar: 'arbitrage', sc: 'scalping', hf: 'hft', ps: 'possize' }[kind]) + '?tv=' + encodeURIComponent(curTv) +
+      fetch('/api/dashboard/' + ({ quant: 'quant', pred: 'predict', overall: 'overall', algo: 'algo', sent: 'sentiment', flow: 'orderflow', plan: 'tradeplan', bt: 'backtest', sr: 'srmap', rs: 'relstrength', mc: 'mcone', vf: 'volforecast', se: 'seasonality', pa: 'patterns', gp: 'gaps', gs: 'gammascalp', oc: 'optionchain', ev: 'events', iv: 'ivsurface', of: 'oiflow', mf: 'mprofile', gx: 'gex', ob: 'optbuy', vp: 'volprice', fp: 'footprint', gb: 'gammablast', ivb: 'ivb', ofc: 'ofchart', mm: 'multimodel', mp: 'manipulation', ar: 'arbitrage', sc: 'scalping', hf: 'hft', ps: 'possize' }[kind]) + '?tv=' + encodeURIComponent(curTv) +
         (kind === 'ps' ? psQuery() : '') + ((kind === 'oc' || kind === 'gx') ? '&exp=' + encodeURIComponent(document.getElementById('mvOcExp').value) : '') +
-        (kind === 'ofc' ? '&tf=' + encodeURIComponent(document.getElementById('mvOfcTf').value) : '') +
+        ((kind === 'ofc' || kind === 'fp') ? '&tf=' + encodeURIComponent(document.getElementById(kind === 'ofc' ? 'mvOfcTf' : 'mvFpTf').value) : '') +
         ((kind === 'gs' && document.getElementById('mvGsIv') && document.getElementById('mvGsIv').value) ? '&iv=' + encodeURIComponent(document.getElementById('mvGsIv').value) : '') +
         ((kind === 'mc' && curPlan && curPlan.side) ? '&side=' + curPlan.side + '&entry=' + curPlan.entry + '&sl=' + curPlan.sl + '&tp1=' + curPlan.tp1 + '&tp2=' + curPlan.tp2 : ''))
         .then(function(r) { return r.json(); }).then(function(d) {
           btn.disabled = false;
           if (!d || !d.success) { out.innerHTML = '<div class="mv-unavail">' + esc((d && d.error) || 'Failed') + '</div>'; return; }
-          out.innerHTML = ({ quant: renderQuant, pred: renderPred, algo: renderAlgo, sent: renderSent, flow: renderFlow, plan: renderPlan, bt: renderBt, sr: renderSr, rs: renderRs, mc: renderMc, vf: renderVf, se: renderSe, pa: renderPa, gp: renderGp, gs: renderGs, oc: renderOc, ev: renderEv, iv: renderIv, of: renderOf, mf: renderMf, gx: renderGx, ob: renderOb, vp: renderVp, ivb: renderIvb, ofc: renderOfc, mm: renderMm, mp: renderMp, ar: renderAr, sc: renderSc, hf: renderHf, ps: renderPs, overall: renderOverall }[kind])(d);
+          out.innerHTML = ({ quant: renderQuant, pred: renderPred, algo: renderAlgo, sent: renderSent, flow: renderFlow, plan: renderPlan, bt: renderBt, sr: renderSr, rs: renderRs, mc: renderMc, vf: renderVf, se: renderSe, pa: renderPa, gp: renderGp, gs: renderGs, oc: renderOc, ev: renderEv, iv: renderIv, of: renderOf, mf: renderMf, gx: renderGx, ob: renderOb, vp: renderVp, fp: renderFp, gb: renderGb, ivb: renderIvb, ofc: renderOfc, mm: renderMm, mp: renderMp, ar: renderAr, sc: renderSc, hf: renderHf, ps: renderPs, overall: renderOverall }[kind])(d);
         }).catch(function() { btn.disabled = false; out.innerHTML = '<div class="mv-unavail">Network error.</div>'; });
     }
     var qBtn = document.getElementById('mvQuantBtn'), pBtn = document.getElementById('mvPredBtn');
@@ -32350,7 +32848,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     if (fBtn) fBtn.addEventListener('click', function() { runExtra('flow', fBtn); });
     var plBtn = document.getElementById('mvPlanBtn'), pdfBtn = document.getElementById('mvPdfBtn');
     if (plBtn) plBtn.addEventListener('click', function() { runExtra('plan', plBtn); });
-    [['mvBtBtn', 'bt'], ['mvSrBtn', 'sr'], ['mvRsBtn', 'rs'], ['mvMcBtn', 'mc'], ['mvVfBtn', 'vf'], ['mvSeBtn', 'se'], ['mvPaBtn', 'pa'], ['mvGpBtn', 'gp'], ['mvGsBtn', 'gs'], ['mvOcBtn', 'oc'], ['mvEvBtn', 'ev'], ['mvIvBtn', 'iv'], ['mvOfBtn', 'of'], ['mvMfBtn', 'mf'], ['mvGxBtn', 'gx'], ['mvObBtn', 'ob'], ['mvVpBtn', 'vp'], ['mvIvbBtn', 'ivb'], ['mvOfcBtn', 'ofc'], ['mvMmBtn', 'mm'], ['mvMpBtn', 'mp'], ['mvArBtn', 'ar'], ['mvScBtn', 'sc'], ['mvHfBtn', 'hf'], ['mvPsBtn', 'ps']].forEach(function(x) {
+    [['mvBtBtn', 'bt'], ['mvSrBtn', 'sr'], ['mvRsBtn', 'rs'], ['mvMcBtn', 'mc'], ['mvVfBtn', 'vf'], ['mvSeBtn', 'se'], ['mvPaBtn', 'pa'], ['mvGpBtn', 'gp'], ['mvGsBtn', 'gs'], ['mvOcBtn', 'oc'], ['mvEvBtn', 'ev'], ['mvIvBtn', 'iv'], ['mvOfBtn', 'of'], ['mvMfBtn', 'mf'], ['mvGxBtn', 'gx'], ['mvObBtn', 'ob'], ['mvVpBtn', 'vp'], ['mvFpBtn', 'fp'], ['mvGbBtn', 'gb'], ['mvIvbBtn', 'ivb'], ['mvOfcBtn', 'ofc'], ['mvMmBtn', 'mm'], ['mvMpBtn', 'mp'], ['mvArBtn', 'ar'], ['mvScBtn', 'sc'], ['mvHfBtn', 'hf'], ['mvPsBtn', 'ps']].forEach(function(x) {
       var b = document.getElementById(x[0]);
       if (b) b.addEventListener('click', function() { runExtra(x[1], b); });
     });
