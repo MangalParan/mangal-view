@@ -7156,7 +7156,7 @@ def _mv_logo():
         try:
             with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'static', 'mv_logo_pdf.json'), encoding='utf-8') as fh:
                 d = json.load(fh)
-            _MV_LOGO = {'w': d['w'], 'h': d['h'], 'rgb': base64.b64decode(d['rgb']), 'a': base64.b64decode(d['a'])}
+            _MV_LOGO = {'w': d['w'], 'h': d['h'], 'rgb': zlib.decompress(base64.b64decode(d['rgb'])), 'a': zlib.decompress(base64.b64decode(d['a']))}
         except Exception:
             _MV_LOGO = False
     return _MV_LOGO or None
@@ -7385,14 +7385,13 @@ def _dash_report_pdf(tv):
     colr = lambda t: GREEN if ('LONG' in t or 'BULL' in t or 'BUYERS' in t) else (RED if ('SHORT' in t or 'BEAR' in t or 'SELLERS' in t) else GREY)
 
     _tx = pdf.M
+    _lh = 78.0
     if pdf.logo:
-        _lh = 58.0
-        pdf.logo_at(pdf.M, pdf.y - _lh + 16, _lh)
-        _tx = pdf.M + _lh * pdf.logo['w'] / float(pdf.logo['h']) + 12
-    pdf._put(_tx, pdf.y - 6, 'Market Analysis Report', 'F2', 20); pdf.y -= 30
-    pdf._put(_tx, pdf.y - 6, tv, 'F2', 14, (0.35, 0.33, 0.28)); pdf.y -= 22
-    if pdf.logo:
-        pdf.y -= 14
+        pdf.logo_at(pdf.M, pdf.y - _lh + 24, _lh)
+        _tx = pdf.M + _lh * pdf.logo['w'] / float(pdf.logo['h']) + 14
+    pdf._put(_tx, pdf.y - 10, 'Mangal View Analysis', 'F2', 30, (0.78, 0.16, 0.16)); pdf.y -= 40
+    pdf._put(_tx, pdf.y - 8, 'Market Analysis Report  -  ' + tv, 'F2', 13, (0.35, 0.33, 0.28)); pdf.y -= 24
+    pdf.y -= 34 if pdf.logo else 8
     pdf.para('Generated %s  |  Last price %s  |  Timeframes 1D, 1H, 30m, 15m, 5m' % (now_ist, _pf(entry)), 8.5, GREY)
 
     # 1) trade plan
