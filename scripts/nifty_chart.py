@@ -9,6 +9,8 @@ Usage:
 """
 
 import json
+import zlib
+import base64
 import math
 import os
 import random
@@ -229,6 +231,7 @@ def verify_password(password, stored_hash):
 MAINTENANCE_HTML = """<!DOCTYPE html>
 <html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0">
 <title>Maintenance - Mangal View</title>
+<link rel="icon" type="image/png" href="/static/favicon.png">
 <style>*{margin:0;padding:0;box-sizing:border-box}body{background:#131722;color:#d1d4dc;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;text-align:center}
 .box{background:#1e222d;border-radius:16px;padding:48px 40px;max-width:480px;box-shadow:0 8px 32px rgba(0,0,0,.4)}
 .icon{font-size:64px;margin-bottom:16px}h1{color:#ffd600;font-size:24px;margin-bottom:12px}
@@ -288,6 +291,7 @@ LOGIN_PAGE = """<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Login - Mangal View</title>
+<link rel="icon" type="image/png" href="/static/favicon.png">
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; }
   body { background: #131722; color: #d1d4dc; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; display: flex; justify-content: center; align-items: center; min-height: 100vh; }
@@ -308,7 +312,8 @@ LOGIN_PAGE = """<!DOCTYPE html>
 </head>
 <body>
 <div class="login-box">
-  <h1>Mangal View</h1>
+  <div style="text-align:center;margin-bottom:6px"><img src="/static/mangalview-logo.png" alt="Mangal View" style="width:130px;height:auto;background:#fff;border-radius:10px;padding:6px"></div>
+  <h1 style="display:none">Mangal View</h1>
   <p class="subtitle">Sign in to access the trading tool</p>
   {{ERROR}}
   <form method="POST" action="/login">
@@ -334,6 +339,7 @@ REGISTER_PAGE = """<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Register - Mangal View</title>
+<link rel="icon" type="image/png" href="/static/favicon.png">
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; }
   body { background: #131722; color: #d1d4dc; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; display: flex; justify-content: center; align-items: center; min-height: 100vh; }
@@ -362,7 +368,8 @@ REGISTER_PAGE = """<!DOCTYPE html>
 </head>
 <body>
 <div class="login-box">
-  <h1>Mangal View</h1>
+  <div style="text-align:center;margin-bottom:6px"><img src="/static/mangalview-logo.png" alt="Mangal View" style="width:130px;height:auto;background:#fff;border-radius:10px;padding:6px"></div>
+  <h1 style="display:none">Mangal View</h1>
   <p class="subtitle">Create a new account</p>
   {{ERROR}}
   <form method="POST" action="/register">
@@ -7141,11 +7148,25 @@ def _pdf_clean(s):
         s = s.replace(k, v)
     return s.encode('latin-1', 'replace').decode('latin-1')
 
+_MV_LOGO = None
+def _mv_logo():
+    """Logo for the PDF reports (pre-rendered RGB + alpha, no image library needed). None if the asset is missing."""
+    global _MV_LOGO
+    if _MV_LOGO is None:
+        try:
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'static', 'mv_logo_pdf.json'), encoding='utf-8') as fh:
+                d = json.load(fh)
+            _MV_LOGO = {'w': d['w'], 'h': d['h'], 'rgb': base64.b64decode(d['rgb']), 'a': base64.b64decode(d['a'])}
+        except Exception:
+            _MV_LOGO = False
+    return _MV_LOGO or None
+
 class _MiniPdf:
     W, H, M = 595.28, 841.89, 40.0
     def __init__(self, title, subtitle):
         self.title, self.subtitle = title, subtitle
         self.pages = []
+        self.logo = _mv_logo()
         self._new_page()
 
     def _new_page(self):
@@ -7161,6 +7182,11 @@ class _MiniPdf:
 
     def _put(self, x, y, s, font='F1', size=9, rgb=(0.12, 0.11, 0.09)):
         self.ops.append('BT /%s %.2f Tf %.3f %.3f %.3f rg %.2f %.2f Td (%s) Tj ET' % (font, size, rgb[0], rgb[1], rgb[2], x, y, self._esc(s)))
+
+    def logo_at(self, x, y, h):
+        """draw the logo on the current page, bottom-left corner at (x, y), height h"""
+        if self.logo:
+            self.ops.append('q %.2f 0 0 %.2f %.2f %.2f cm /Im1 Do Q' % (h * self.logo['w'] / float(self.logo['h']), h, x, y))
 
     def _need(self, h):
         if self.y - h < self.M + 18:
@@ -7248,13 +7274,28 @@ class _MiniPdf:
         add(b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>')
         add(b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>')
         add(b'<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>')
+        lg = self.logo
+        xo = ''
+        if lg:
+            sm = add(b'<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode /Length %d >>\nstream\n' % (lg['w'], lg['h'], len(zlib.compress(lg['a'], 9))) + zlib.compress(lg['a'], 9) + b'\nendstream')
+            zrgb = zlib.compress(lg['rgb'], 9)
+            im_ = add(b'<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask %d 0 R /Filter /FlateDecode /Length %d >>\nstream\n' % (lg['w'], lg['h'], sm, len(zrgb)) + zrgb + b'\nendstream')
+            xo = ' /XObject << /Im1 %d 0 R >>' % im_
         kids = []
         for i, ops in enumerate(self.pages):
-            foot = ('BT /F1 7 Tf 0.5 0.5 0.5 rg %.2f 24 Td (%s) Tj ET BT /F1 7 Tf 0.5 0.5 0.5 rg %.2f 24 Td (Page %d of %d) Tj ET' % (
-                self.M, self._esc(self.title + ' - rule-based analysis for education, not financial advice'), self.W - self.M - 46, i + 1, n))
+            # footer: logo at the bottom-left of every page, text to its right
+            lh = 30.0
+            tx = self.M
+            foot = ''
+            if lg:
+                lw = lh * lg['w'] / float(lg['h'])
+                foot = 'q %.2f 0 0 %.2f %.2f 8 cm /Im1 Do Q ' % (lw, lh, self.M)
+                tx = self.M + lw + 8
+            foot += ('BT /F1 7 Tf 0.5 0.5 0.5 rg %.2f 24 Td (%s) Tj ET BT /F1 7 Tf 0.5 0.5 0.5 rg %.2f 24 Td (Page %d of %d) Tj ET' % (
+                tx, self._esc(self.title + ' - rule-based analysis for education, not financial advice'), self.W - self.M - 46, i + 1, n))
             body = ('\n'.join(ops) + '\n' + foot).encode('latin-1', 'replace')
             cid = add(b'<< /Length %d >>\nstream\n' % len(body) + body + b'\nendstream')
-            pid = add(('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %.2f %.2f] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> /Contents %d 0 R >>' % (self.W, self.H, cid)).encode())
+            pid = add(('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %.2f %.2f] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >>%s >> /Contents %d 0 R >>' % (self.W, self.H, xo, cid)).encode())
             kids.append(pid)
         objs[1] = ('<< /Type /Pages /Kids [%s] /Count %d >>' % (' '.join('%d 0 R' % k for k in kids), len(kids))).encode()
         out = bytearray(b'%PDF-1.4\n')
@@ -7343,8 +7384,15 @@ def _dash_report_pdf(tv):
     GREEN, RED, GREY = (0.10, 0.50, 0.29), (0.75, 0.22, 0.17), (0.45, 0.43, 0.38)
     colr = lambda t: GREEN if ('LONG' in t or 'BULL' in t or 'BUYERS' in t) else (RED if ('SHORT' in t or 'BEAR' in t or 'SELLERS' in t) else GREY)
 
-    pdf._put(pdf.M, pdf.y, 'Market Analysis Report', 'F2', 20); pdf.y -= 24
-    pdf._put(pdf.M, pdf.y, tv, 'F2', 14, (0.35, 0.33, 0.28)); pdf.y -= 16
+    _tx = pdf.M
+    if pdf.logo:
+        _lh = 58.0
+        pdf.logo_at(pdf.M, pdf.y - _lh + 16, _lh)
+        _tx = pdf.M + _lh * pdf.logo['w'] / float(pdf.logo['h']) + 12
+    pdf._put(_tx, pdf.y - 6, 'Market Analysis Report', 'F2', 20); pdf.y -= 30
+    pdf._put(_tx, pdf.y - 6, tv, 'F2', 14, (0.35, 0.33, 0.28)); pdf.y -= 22
+    if pdf.logo:
+        pdf.y -= 14
     pdf.para('Generated %s  |  Last price %s  |  Timeframes 1D, 1H, 30m, 15m, 5m' % (now_ist, _pf(entry)), 8.5, GREY)
 
     # 1) trade plan
@@ -29831,6 +29879,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Nifty 50 - Live Chart</title>
+<link rel="icon" type="image/png" href="/static/favicon.png">
 <style>
   :root {
     --bg-primary: #131722;
@@ -31290,7 +31339,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <div class="mv-topbar"></div>
   <div class="mv-wrap">
     <div class="mv-head">
-      <div class="mv-brand">MANGALVIEW</div>
+      <div class="mv-brand"><img src="/static/mangalview-logo.png" alt="" style="height:38px;width:auto;vertical-align:middle;margin-right:8px">MANGALVIEW</div>
       <div class="mv-date" id="mvDate">—</div>
     </div>
 
@@ -33316,6 +33365,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
 <div class="header">
   <div class="header-left">
+    <img src="/static/mangalview-logo.png" alt="Mangal View" title="Mangal View" style="height:34px;width:auto;margin-right:10px;background:#fff;border-radius:6px;padding:2px">
     <div>
       <select class="symbol-select" id="symbolSelect">
         <option value="NIFTY50" selected>NIFTY 50</option>
@@ -35812,7 +35862,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <span class="il-st" id="legST"></span>
     <span class="il-sar" id="legSAR"></span>
   </div>
-  <div class="loading-overlay" id="loader"><div class="loading-brand">Mangal View</div><div class="spinner"></div><div class="loading-text">Loading chart data...</div></div>
+  <div class="loading-overlay" id="loader"><img src="/static/mangalview-logo.png" alt="Mangal View" style="height:90px;width:auto;margin-bottom:10px;background:#fff;border-radius:10px;padding:6px"><div class="loading-brand">Mangal View</div><div class="spinner"></div><div class="loading-text">Loading chart data...</div></div>
   <div class="signal-tooltip" id="signalTooltip"></div>
 
   <!-- Signal Analysis Panel -->
