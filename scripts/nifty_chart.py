@@ -12483,7 +12483,7 @@ def _dash_volprice(tv):
     C.append({'title': 'Caution', 'text': 'True build-up and unwinding are defined with open interest. This table uses VOLUME as the participation measure, so it shows how forcefully price is moving, not whether positions are being opened or closed (see "OI build-up flow" for that where option data is reachable). Source: %s. The still-forming bar is excluded. Educational model, not financial advice.' % src})
     return {'rows': rows, 'score': round(score, 2), 'bias': bias, 'source': src, 'comments': C}
 
-_TV_SID_RE = re.compile(r'^[A-Za-z0-9._:%+=\-]{8,400}$')
+_TV_SID_RE = re.compile(r'^[A-Za-z0-9._:%+=/\-]{8,400}$')
 
 @app.route('/api/dashboard/tvauth', methods=['GET', 'POST', 'DELETE'])
 @login_required
