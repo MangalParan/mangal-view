@@ -286,6 +286,8 @@ Models from `_dash_spotscan`: Multi-timeframe 2.0, Trend 1.5, Market profile 1.2
 ---
 
 ## 11. Known limitations
+
+- **Data delay (TradingView):** the app connects to the TradingView websocket anonymously by default, which gives *delayed* exchange data (NSE/BSE/MCX = 15 min, `update_mode: delayed_streaming_900`); crypto is real-time. To get the data your own plan is entitled to, an admin (browser session that opened `/admin?key=...`) pastes the `sessionid` / `sessionid_sign` cookies into the small **TradingView login** box in the Symbol tab (stored server-side in `site_settings`, never sent back to the browser; Remove button clears them). Alternatively set the server env var `TV_SESSIONID` (the `sessionid` cookie of a logged-in tradingview.com session; optionally `TV_SESSIONID_SIGN`) - the app then fetches/refreshes an auth token every 3 h. `TV_AUTH_TOKEN` can be used instead. Check with `/api/dashboard/tvstatus?tv=NSE:NIFTY` (`delayed: false` = real-time). NSE real-time also needs the NSE market-data add-on in TradingView; the plan alone does not include it.
 - **No live option chain here** (NSE blocks the server, Zerodha not connected): option premiums are theoretical in the sandbox; OI walls, gamma flip, OI flow and the Option-chain model are only exercised with synthetic data. First live run should be checked by hand.
 - **Delta / footprint / CVD are estimated from candles**, not from bid/ask or tick data. Index volume comes from futures; FX / commodity feeds carry tick volume.
 - **Small samples:** about 300 bars per timeframe, so IB, seasonality and delta-edge statistics cover only recent sessions (24-hour markets give 2–3 IB sessions).

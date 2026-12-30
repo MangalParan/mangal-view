@@ -12483,6 +12483,60 @@ def _dash_volprice(tv):
     C.append({'title': 'Caution', 'text': 'True build-up and unwinding are defined with open interest. This table uses VOLUME as the participation measure, so it shows how forcefully price is moving, not whether positions are being opened or closed (see "OI build-up flow" for that where option data is reachable). Source: %s. The still-forming bar is excluded. Educational model, not financial advice.' % src})
     return {'rows': rows, 'score': round(score, 2), 'bias': bias, 'source': src, 'comments': C}
 
+_TV_SID_RE = re.compile(r'^[A-Za-z0-9._:%+=\-]{8,400}$')
+
+@app.route('/api/dashboard/tvauth', methods=['GET', 'POST', 'DELETE'])
+@login_required
+def api_dash_tvauth():
+    """Admin only (same session flag as /admin): save / clear the TradingView sessionid (+ sessionid_sign) used for real-time data.
+    The values are never sent back to the browser - only whether they are set and whether login worked."""
+    if not session.get('admin'):
+        return jsonify({'error': 'admin only - open /admin?key=... in this browser first'}), 403
+    if request.method in ('POST', 'DELETE'):
+        d = (request.get_json(silent=True) or {}) if request.method == 'POST' else {}
+        sid = str(d.get('sessionid') or '').strip()
+        sg = str(d.get('sessionid_sign') or '').strip()
+        if request.method == 'POST':
+            if not _TV_SID_RE.match(sid) or (sg and not _TV_SID_RE.match(sg)):
+                return jsonify({'error': 'That does not look like a TradingView sessionid / sessionid_sign value (copy the cookie value only).'}), 400
+        try:
+            with sqlite3.connect(DB_PATH) as db_:
+                if request.method == 'POST':
+                    db_.execute("INSERT OR REPLACE INTO site_settings (key, value) VALUES ('tv_sessionid', ?)", (sid,))
+                    db_.execute("INSERT OR REPLACE INTO site_settings (key, value) VALUES ('tv_sessionid_sign', ?)", (sg,))
+                else:
+                    db_.execute("DELETE FROM site_settings WHERE key IN ('tv_sessionid','tv_sessionid_sign')")
+        except Exception:
+            return jsonify({'error': 'could not save'}), 500
+        _TV_AUTH.update(tok=None, err=None, ts=0.0, sid=None)
+        _TV_MODES.clear()
+        _DASH_CANDLE_CACHE.clear()      # drop candles cached under the old login
+    sid, sg = _tv_cred()
+    tok = _tv_auth_token() if sid else None
+    return jsonify({'configured': bool(sid), 'signSet': bool(sg), 'loggedIn': bool(sid) and _TV_AUTH['src'] == 'TV_SESSIONID' and not _TV_AUTH['err'],
+                    'error': _TV_AUTH['err']})
+
+
+@app.route('/api/dashboard/tvstatus', methods=['GET'])
+@login_required
+def api_dash_tvstatus():
+    """Is TradingView data real-time or delayed for this symbol? (update_mode: streaming = real-time, delayed_streaming_900 = 15 min delayed)"""
+    tv = (request.args.get('tv') or 'NSE:NIFTY').upper()
+    if not re.match(_DASH_TV_SYM_RE + '$', tv):
+        return jsonify({'error': 'bad symbol'}), 400
+    _tv_auth_token()
+    try:
+        c = fetch_tradingview_data('5m', tv)
+    except Exception:
+        c = []
+    mode = _TV_MODES.get(tv)
+    last = c[-1] if c else None
+    delayed = None if not mode else ('delayed' in mode)
+    return jsonify({'symbol': tv, 'auth': _TV_AUTH['src'], 'authError': _TV_AUTH['err'], 'updateMode': mode, 'delayed': delayed,
+                    'lastCandleTime': (last or {}).get('time'), 'bars': len(c),
+                    'note': ('Real-time data.' if delayed is False else 'Data is DELAYED (usually 15 min). Set TV_SESSIONID on the server and make sure your TradingView plan has real-time data for this exchange.' if delayed else 'Unknown')})
+
+
 @app.route('/api/dashboard/volprice', methods=['GET'])
 @login_required
 def dashboard_volprice():
@@ -22033,6 +22087,61 @@ def fetch_nifty_data(interval_key, symbol_key="NIFTY50"):
     return candles
 
 
+_TV_AUTH = {'tok': None, 'ts': 0.0, 'src': 'anonymous', 'err': None}
+_TV_MODES = {}          # tv symbol -> update_mode last reported by TradingView (streaming / delayed_streaming_900 ...)
+_TV_AUTH_LOCK = _threading.Lock()
+
+def _tv_cred():
+    """(sessionid, sessionid_sign): the admin-saved values (site_settings) win over the TV_SESSIONID / TV_SESSIONID_SIGN env vars."""
+    sid = sg = ''
+    try:
+        with sqlite3.connect(DB_PATH) as db_:
+            for k, v in db_.execute("SELECT key, value FROM site_settings WHERE key IN ('tv_sessionid','tv_sessionid_sign')").fetchall():
+                if k == 'tv_sessionid': sid = (v or '').strip()
+                else: sg = (v or '').strip()
+    except Exception:
+        pass
+    if not sid:
+        sid, sg = os.environ.get('TV_SESSIONID', '').strip(), os.environ.get('TV_SESSIONID_SIGN', '').strip()
+    return sid, sg
+
+def _tv_auth_token():
+    """TradingView auth token so the websocket gets the data the user's own plan is entitled to.
+
+    Anonymous connections only ever get delayed exchange data (NSE/BSE/MCX = 15 min). Set the env var
+    TV_SESSIONID (the 'sessionid' cookie of a logged-in tradingview.com browser session; optionally also
+    TV_SESSIONID_SIGN for the 'sessionid_sign' cookie) and the token is fetched and refreshed every 3 hours.
+    TV_AUTH_TOKEN can be set instead to supply a token directly. Returns 'unauthorized_user_token' if neither works."""
+    anon = 'unauthorized_user_token'
+    sid, sg = _tv_cred()
+    direct = os.environ.get('TV_AUTH_TOKEN', '').strip()
+    if not sid:
+        _TV_AUTH.update(tok=None, err=None, src='anonymous')
+        if direct:
+            _TV_AUTH.update(src='TV_AUTH_TOKEN', err=None)
+            return direct
+        return anon
+    with _TV_AUTH_LOCK:
+        now = _zd_time.time()
+        if _TV_AUTH['tok'] and _TV_AUTH.get('sid') == sid and now - _TV_AUTH['ts'] < 3 * 3600:
+            return _TV_AUTH['tok']
+        if _TV_AUTH['err'] and _TV_AUTH.get('sid') == sid and now - _TV_AUTH['ts'] < 300:      # failed recently: do not hammer TradingView
+            return direct or anon
+        _TV_AUTH['ts'] = now; _TV_AUTH['sid'] = sid
+        try:
+            ck = 'sessionid=' + sid
+            if sg:
+                ck += '; sessionid_sign=' + sg
+            r = cffi_requests.get('https://www.tradingview.com/', headers={'Cookie': ck, 'Accept-Language': 'en-US,en;q=0.9'}, impersonate='chrome', timeout=15)
+            m = re.search(r'"auth_token":"([^"]+)"', r.text)
+            if not m:
+                raise ValueError('auth_token not found - the TV_SESSIONID cookie is invalid or expired (log in again and copy the new sessionid)')
+            _TV_AUTH.update(tok=m.group(1), src='TV_SESSIONID', err=None)
+            return _TV_AUTH['tok']
+        except Exception as e:
+            _TV_AUTH.update(tok=None, err=str(e)[:200])
+            return direct or anon
+
 def fetch_tradingview_data(interval_key, symbol_key="NIFTY50"):
     """Fetch OHLCV candlestick data from TradingView via their WebSocket API.
 
@@ -22080,9 +22189,9 @@ def fetch_tradingview_data(interval_key, symbol_key="NIFTY50"):
         ws.settimeout(15)
         ws.connect(
             "wss://data.tradingview.com/socket.io/websocket",
-            header={"Origin": "https://data.tradingview.com"},
+            header={"Origin": "https://www.tradingview.com"},
         )
-        ws.send(_msg("set_auth_token", ["unauthorized_user_token"]))
+        ws.send(_msg("set_auth_token", [_tv_auth_token()]))
         ws.send(_msg("chart_create_session", [cs, ""]))
         # Futures/commodities use 'none' adjustment; equities use 'splits'
         is_futures = tv_symbol.endswith("1!") or tv_symbol.startswith(("MCX:", "NYMEX:", "COMEX:", "TVC:", "OANDA:"))
@@ -22105,6 +22214,9 @@ def fetch_tradingview_data(interval_key, symbol_key="NIFTY50"):
         ws.close()
     except Exception:
         return []
+    _um = re.search(r'"update_mode":"([a-z_0-9]+)"', raw_data)
+    if _um:
+        _TV_MODES[tv_symbol] = _um.group(1)
 
     matches = re.findall(r'"i":(\d+),"v":\[([^\]]+)\]', raw_data)
     if not matches:
@@ -31481,6 +31593,20 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <button class="mv-analyse-btn" id="mvAllBtn" type="button" title="Runs every analysis for this symbol and shows the detailed results one after another" style="background:#1a7f4b;color:#fff">All analysis</button>
             <button class="mv-analyse-btn" id="mvPdfBtn" type="button" style="background:#1d1b16;color:#fff">Download PDF</button>
           </div>
+          <div id="mvTvBox" style="display:none;margin-top:10px">
+            <details style="border:1px solid #e6e1d6;border-radius:8px;padding:6px 10px;background:#faf8f3;font-size:12px">
+              <summary style="cursor:pointer;font-weight:600">TradingView login for real-time data (admin) <span id="mvTvState" style="font-weight:400;color:#78716c"></span></summary>
+              <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+                <input id="mvTvSid" type="password" autocomplete="off" placeholder="sessionid cookie" style="width:230px;padding:6px 8px;border:1px solid #e6e1d6;border-radius:6px;font-size:12px">
+                <input id="mvTvSign" type="password" autocomplete="off" placeholder="sessionid_sign cookie" style="width:230px;padding:6px 8px;border:1px solid #e6e1d6;border-radius:6px;font-size:12px">
+                <button class="mv-analyse-btn" id="mvTvSave" type="button" style="padding:6px 12px">Save</button>
+                <button class="mv-analyse-btn" id="mvTvCheck" type="button" style="padding:6px 12px">Check data</button>
+                <button class="mv-analyse-btn" id="mvTvClear" type="button" style="padding:6px 12px">Remove</button>
+              </div>
+              <div id="mvTvMsg" style="margin-top:6px;color:#57534e"></div>
+              <div style="margin-top:4px;color:#78716c">Paste the cookie values from tradingview.com (browser developer tools, Application, Cookies). They are stored on the server and never shown again. NSE real-time also needs the NSE data add-on on your TradingView account.</div>
+            </details>
+          </div>
           <div id="mvAllOut" style="margin-top:12px"></div>
           <div id="mvQuantOut" style="margin-top:12px"></div>
           <div id="mvPredOut" style="margin-top:12px"></div>
@@ -33082,6 +33208,39 @@ HTML_PAGE = r"""<!DOCTYPE html>
     var sBtn = document.getElementById('mvSentBtn'), fBtn = document.getElementById('mvFlowBtn');
     if (sBtn) sBtn.addEventListener('click', function() { runExtra('sent', sBtn); });
     if (fBtn) fBtn.addEventListener('click', function() { runExtra('flow', fBtn); });
+    (function() {
+      var box = document.getElementById('mvTvBox'); if (!box) return;
+      var st = document.getElementById('mvTvState'), msg = document.getElementById('mvTvMsg');
+      var sid = document.getElementById('mvTvSid'), sg = document.getElementById('mvTvSign');
+      function show(d) {
+        if (!d) return;
+        st.textContent = d.error ? '- login failed' : (d.loggedIn ? '- logged in' : (d.configured ? '- saved' : '- not set (delayed data)'));
+        if (d.error) msg.textContent = d.error;
+      }
+      function call(method, body) {
+        return fetch('/api/dashboard/tvauth', { method: method, credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined })
+          .then(function(r) { return r.json().then(function(j) { return { ok: r.ok, status: r.status, j: j }; }); });
+      }
+      call('GET').then(function(r) { if (r.status === 403 || !r.ok) return; box.style.display = ''; show(r.j); }).catch(function() {});
+      document.getElementById('mvTvSave').addEventListener('click', function() {
+        msg.textContent = 'Saving…';
+        call('POST', { sessionid: sid.value, sessionid_sign: sg.value }).then(function(r) {
+          if (!r.ok) { msg.textContent = (r.j && r.j.error) || 'Could not save'; return; }
+          sid.value = ''; sg.value = '';
+          msg.textContent = r.j.loggedIn ? 'Saved. Logged in to TradingView - now press Check data.' : 'Saved, but TradingView login did not work: ' + (r.j.error || 'unknown');
+          show(r.j);
+        });
+      });
+      document.getElementById('mvTvClear').addEventListener('click', function() {
+        call('DELETE').then(function(r) { msg.textContent = 'Removed - data is delayed again.'; show(r.j); });
+      });
+      document.getElementById('mvTvCheck').addEventListener('click', function() {
+        var tv = curTv || 'NSE:NIFTY'; msg.textContent = 'Checking ' + tv + '…';
+        fetch('/api/dashboard/tvstatus?tv=' + encodeURIComponent(tv), { credentials: 'same-origin' }).then(function(r) { return r.json(); }).then(function(d) {
+          msg.textContent = d.error ? d.error : (d.symbol + ': ' + (d.delayed === false ? 'REAL-TIME' : (d.delayed ? 'DELAYED (' + d.updateMode + ')' : 'unknown')) + ' - login: ' + d.auth + (d.authError ? ' (' + d.authError + ')' : ''));
+        }).catch(function() { msg.textContent = 'Check failed'; });
+      });
+    })();
     var plBtn = document.getElementById('mvPlanBtn'), pdfBtn = document.getElementById('mvPdfBtn');
     if (plBtn) plBtn.addEventListener('click', function() { runExtra('plan', plBtn); });
     [['mvBtBtn', 'bt'], ['mvSrBtn', 'sr'], ['mvRsBtn', 'rs'], ['mvMcBtn', 'mc'], ['mvVfBtn', 'vf'], ['mvSeBtn', 'se'], ['mvPaBtn', 'pa'], ['mvGpBtn', 'gp'], ['mvGsBtn', 'gs'], ['mvOcBtn', 'oc'], ['mvEvBtn', 'ev'], ['mvIvBtn', 'iv'], ['mvOfBtn', 'of'], ['mvMfBtn', 'mf'], ['mvGxBtn', 'gx'], ['mvObBtn', 'ob'], ['mvVpBtn', 'vp'], ['mvFpBtn', 'fp'], ['mvGbBtn', 'gb'], ['mvIvbBtn', 'ivb'], ['mvOfcBtn', 'ofc'], ['mvMmBtn', 'mm'], ['mvMpBtn', 'mp'], ['mvArBtn', 'ar'], ['mvScBtn', 'sc'], ['mvHfBtn', 'hf'], ['mvPsBtn', 'ps']].forEach(function(x) {
