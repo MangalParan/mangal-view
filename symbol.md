@@ -223,6 +223,8 @@ Infers which kind of algorithmic behaviour is visible from price/volume footprin
 ## 7. Multi Model *(detailed)*
 **Requirement:** a table with Time frame, Order flow, Market profile & volume flow, Volume-Price, Multi time frame, Quant, Overall, Options buying, Gamma scalping, GEX, Entry, SL, TP and Confidence score; plus a **5m Multi Model** button that repeats every 5 minutes, keeps earlier results, and stops when pressed again.
 
+**Update - Run Multi Model + IVB column:** a **Run Multi Model** button with a timeframe selector (1m, 3m, 5m, 15m, 30m, 1h, 1d) runs the same Multi Model analysis on that single timeframe and repeats every bar (1d: hourly), keeping up to 200 results; pressing it again stops it, changing the timeframe while running restarts with a fresh history. The **5m Multi Model** button is unchanged. A new **IVB** column (Initial Balance score from `_dash_ivb`, weight 0.8) sits after Volume-Price; it is symbol-wide, so it appears in single-timeframe rows and in the ALL row. 1m / 3m use extra candle fetches and the same Volume-Price / Quant maths.
+
 `_dash_multimodel(tv, tfs)`:
 - **Per-timeframe models** (rows 1d, 1h, 30m, 15m, 5m): Order flow (delta % / 25 + divergence ±0.3 + absorption/imbalance), Volume-Price, Multi-timeframe (SuperTrend, EMA cross, trend, technical rating), Quant (`perTf`/0.5).
 - **Symbol-wide models** (shown in the ALL row, and feeding every row): Market profile (× 1.5), Overall (/0.6), Options buying (dirScore × 1.5; F&O only), GEX lean (below flip −0.5, above +0.3), Gamma scalping (decision text only, not directional). Gamma scalping is cached 15 minutes.

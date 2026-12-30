@@ -7784,7 +7784,7 @@ def _dash_report_pdf(tv):
     # 29) Multi Model
     if mmr:
         pdf.heading('29. Multi Model (every model on every timeframe)')
-        cols = [('of', 'Flow'), ('mp', 'Profile'), ('vp', 'Vol-Px'), ('mtf', 'MTF'), ('quant', 'Quant'), ('ov', 'Overall'), ('ob', 'OptBuy'), ('gs', 'GammaSc'), ('gx', 'GEX')]
+        cols = [('of', 'Flow'), ('mp', 'Profile'), ('vp', 'Vol-Px'), ('ivb', 'IVB'), ('mtf', 'MTF'), ('quant', 'Quant'), ('ov', 'Overall'), ('ob', 'OptBuy'), ('gs', 'GammaSc'), ('gx', 'GEX')]
         mrows = []
         for r_ in mmr['rows']:
             cell = lambda k: ('-' if k not in r_['cells'] else ('%+.2f' % r_['cells'][k]['s'] if r_['cells'][k]['s'] is not None else r_['cells'][k]['txt'][:7]))
@@ -7793,7 +7793,7 @@ def _dash_report_pdf(tv):
         pdf.mono('%-4s ' % 'TF' + ' '.join('%7s' % n_ for _k, n_ in cols) + ' %-5s %5s %9s %9s %9s %9s' % ('Sig', 'Conf', 'Entry', 'SL', 'TP1', 'TP2'), mrows, 5.6)
         allr = next((r_ for r_ in mmr['rows'] if r_['tf'] == 'ALL'), None)
         if allr:
-            sy = [(n_, allr['cells'][k]) for k, n_ in (('mp', 'Market profile'), ('ov', 'Overall'), ('ob', 'Options buying'), ('gx', 'GEX'), ('gs', 'Gamma scalping')) if k in allr['cells']]
+            sy = [(n_, allr['cells'][k]) for k, n_ in (('mp', 'Market profile'), ('ivb', 'IVB'), ('ov', 'Overall'), ('ob', 'Options buying'), ('gx', 'GEX'), ('gs', 'Gamma scalping')) if k in allr['cells']]
             pdf.para('Combined: %s, score %+.2f, confidence %d, %d%% agreement. Symbol-wide models: %s.' % (allr['side'], allr['score'], allr['conf'], allr['agree'], '; '.join('%s %s' % (n_, c_['txt']) for n_, c_ in sy) or 'none'), 8.6, label='ALL row')
         pdf.para(mmr['note'], 7.8, GREY)
 
@@ -12557,7 +12557,8 @@ def dashboard_volprice():
 # plus symbol-wide models (market profile, overall, options buying, GEX, gamma scalping) -> combined signal, Entry/SL/TP, confidence. ---
 _MM_TFS = ['1d', '1h', '30m', '15m', '5m']
 _MM_TFW = {'1d': 0.15, '1h': 0.25, '30m': 0.20, '15m': 0.20, '5m': 0.20}
-_MM_W = {'of': 1.0, 'vp': 1.0, 'mtf': 1.5, 'quant': 1.0, 'mp': 1.2, 'ov': 2.0, 'ob': 1.0, 'gx': 0.5}
+_MM_W = {'of': 1.0, 'vp': 1.0, 'ivb': 0.8, 'mtf': 1.5, 'quant': 1.0, 'mp': 1.2, 'ov': 2.0, 'ob': 1.0, 'gx': 0.5}
+_MM_ALLOWED = ['1m', '3m', '5m', '15m', '30m', '1h', '1d']   # timeframes the 'Run Multi Model' button can use (the table button keeps _MM_TFS)
 _MM_GS_CACHE = {}   # gamma scalping is slow (Monte Carlo) and slow-moving: reuse for 15 minutes
 
 def _mm_cl(x):
@@ -12574,9 +12575,22 @@ def _mm_mtf_score(a):
         parts.append(_mm_cl((a['technicalScore'] - 50) / 40.0))
     return sum(parts) / len(parts) if parts else None
 
+def _mm_vp_row(cs):
+    """Volume-Price read (bar + swing) for one candle list, same maths as _dash_volprice - used for 1m / 3m."""
+    cs = cs[:-1]
+    vols = [c.get('volume', 0) or 0 for c in cs]
+    if sum(vols[-60:]) <= 0:
+        return None
+    closes = [c['close'] for c in cs]
+    trs = [max(cs[i]['high'] - cs[i]['low'], abs(cs[i]['high'] - closes[i - 1]), abs(cs[i]['low'] - closes[i - 1])) for i in range(1, len(cs))]
+    atr = sum(trs[-14:]) / 14
+    bar = _vp_classify(closes, vols, atr, 1, 20)
+    swing = _vp_classify(closes, vols, atr, 5, 20)
+    return {'bar': bar, 'swing': swing} if (bar and swing) else None
+
 def _dash_multimodel(tv, tfs=None):
     from concurrent.futures import ThreadPoolExecutor as _TPE
-    tfs = [t for t in (tfs or _MM_TFS) if t in _MM_TFS]
+    tfs = [t for t in (tfs or _MM_TFS) if t in _MM_ALLOWED]
     single = len(tfs) == 1
     src = tv + '1!' if tv in ('NSE:NIFTY', 'NSE:BANKNIFTY') else tv
     def safe(fn, *a):
@@ -12596,11 +12610,18 @@ def _dash_multimodel(tv, tfs=None):
     with _TPE(max_workers=8) as ex:
         j = {'cdl': ex.submit(_dash_candles_all, tv), 'scdl': ex.submit(_dash_candles_all, src), 'vp': ex.submit(safe, _dash_volprice, tv),
              'ov': ex.submit(safe, _dash_overall, tv), 'mf': ex.submit(safe, _dash_mprofile, tv), 'gx': ex.submit(safe, _dash_gex, tv, 0),
-             'gs': ex.submit(gs_cached)}
+             'gs': ex.submit(gs_cached), 'ivb': ex.submit(safe, _dash_ivb, tv)}
+        extra = [tf for tf in tfs if tf not in _DASH_ANALYSIS_TF]          # 1m / 3m are not part of the standard set
+        xc = {('t', tf): ex.submit(_dash_candles, tv, tf) for tf in extra}
+        xc.update({('s', tf): ex.submit(_dash_candles, src, tf) for tf in extra})
         tfa = {tf: ex.submit(safe, _dash_tf_analysis, tv, tf) for tf in tfs}
         R = {k: f.result() for k, f in j.items()}
         TA = {tf: f.result() for tf, f in tfa.items()}
-    ov, mf, gx, gs, vp = R['ov'], R['mf'], R['gx'], R['gs'], R['vp']
+        XC = {k: f.result() for k, f in xc.items()}
+    for tf in extra:
+        R['cdl'][tf] = XC.get(('t', tf)) or []
+        R['scdl'][tf] = XC.get(('s', tf)) or []
+    ov, mf, gx, gs, vp, ivb = R['ov'], R['mf'], R['gx'], R['gs'], R['vp'], R['ivb']
     ob = safe(_dash_optbuy, tv, 0, {'ov': ov, 'mf': mf, 'gx': gx})
     cdl, scdl = R['cdl'], R['scdl']
     qb = None
@@ -12624,6 +12645,8 @@ def _dash_multimodel(tv, tfs=None):
         sym['gx'] = {'s': -0.5 if spot < gx['flip'] else 0.3, 'txt': '%s, flip %.0f' % (str(gx.get('regime', '')).title(), gx['flip'])}
     if gs:
         sym['gs'] = {'s': None, 'txt': gs['decision'].split(' - ')[0]}
+    if ivb and ivb.get('state'):
+        sym['ivb'] = {'s': _mm_cl(ivb['score'] / 0.6), 'txt': str(ivb.get('bias', '')).title() + ', ' + str(ivb['state']).split(' (')[0].lower().replace(' ib', ' IB')}
     rows = []
     for tf in tfs:
         cs = cdl.get(tf) or []
@@ -12637,6 +12660,11 @@ def _dash_multimodel(tv, tfs=None):
             s = _mm_cl(o['deltaPct'] / 25.0 + {'bullish': 0.3, 'bearish': -0.3}.get(o['divergence'], 0) + 0.1 * (o['absorbBull'] - o['absorbBear']) + 0.1 * (o['imbBuy'] - o['imbSell']))
             cells['of'] = {'s': s, 'txt': str(o.get('control', ''))}
         v = vprow.get(tf)
+        if not v and tf not in _VP_TFS and len(cs) >= 40:
+            try:
+                v = _mm_vp_row(cs)
+            except Exception:
+                v = None
         if v:
             cells['vp'] = {'s': _mm_cl(0.4 * v['bar']['val'] + 0.6 * v['swing']['val']), 'txt': v['swing']['signal'].title()}
         a = TA.get(tf)
@@ -12645,6 +12673,13 @@ def _dash_multimodel(tv, tfs=None):
             cells['mtf'] = {'s': _mm_cl(ms), 'txt': '%s, ST %s' % (str(a.get('trendBias')).title(), (a['superTrend']['direction'] if a.get('superTrend') else 'n/a'))}
         if qb and tf in qb['perTf']:
             cells['quant'] = {'s': _mm_cl(qb['perTf'][tf] / 0.5), 'txt': ''}
+        elif tf not in _QB_TF_W:
+            try:
+                qx = _dash_quant_bias({'5m': _dash_quant_tf(cs)})      # single-timeframe read (1m / 3m)
+                if qx:
+                    cells['quant'] = {'s': _mm_cl(qx['perTf']['5m'] / 0.5), 'txt': ''}
+            except Exception:
+                pass
         if single:
             cells.update(sym)
         # composite
@@ -12693,7 +12728,7 @@ def _dash_multimodel(tv, tfs=None):
                 plan = {'entry': round(last, 2), 'sl': round(last - sg * rk, 2), 'tp1': round(last + sg * 1.5 * rk, 2), 'tp2': round(last + sg * 3.0 * rk, 2), 'atr': round(atr, 2)}
         allc = dict(sym)
         rows.append({'tf': 'ALL', 'cells': allc, 'score': round(S, 2), 'agree': round(agree * 100), 'side': side, 'conf': int(round(100 * min(1.0, abs(S) / 0.5) * agree)), 'plan': plan, 'models': len(sym), 'last': ref['last']})
-    missing = [n for k_, n in (('mp', 'Market profile & volume flow'), ('ov', 'Overall analysis'), ('ob', 'Options buying (NSE/BSE F&O symbols only)'), ('gx', 'GEX'), ('gs', 'Gamma scalping')) if k_ not in sym]
+    missing = [n for k_, n in (('mp', 'Market profile & volume flow'), ('ivb', 'IVB (Initial Balance)'), ('ov', 'Overall analysis'), ('ob', 'Options buying (NSE/BSE F&O symbols only)'), ('gx', 'GEX'), ('gs', 'Gamma scalping')) if k_ not in sym]
     return {'rows': rows, 'source': src, 'missing': missing, 'single': single, 'ts': int(_zd_time.time()), 'spot': spot,
             'note': 'Each cell is a model score from -1 (bearish) to +1 (bullish). Order flow, Volume-Price, Multi-timeframe and Quant are measured on that row\'s timeframe; Market profile, Overall, Options buying, GEX and Gamma scalping are symbol-wide and shown in the ' + ('row below' if single else 'ALL row') + ' (they also feed every row\'s combined score). Signal = weighted vote (Overall 2.0, Multi-timeframe 1.5, Market profile 1.2, others 1.0, GEX 0.5); BUY/SELL needs |score| >= 0.15 and 60% of the weight agreeing. Entry = last close, SL = 1.5 x ATR of that timeframe, TP1 = 1.5R, TP2 = 3R. Confidence = score strength x agreement; it is not a probability of profit. Educational model, not financial advice.'}
 
@@ -12706,7 +12741,7 @@ def dashboard_multimodel():
         return jsonify({'success': False, 'error': 'Run Analyse first'}), 400
     tf = (request.args.get('tf') or '').strip().lower()
     try:
-        r = _dash_multimodel(tv, [tf] if tf in _MM_TFS else None)
+        r = _dash_multimodel(tv, [tf] if tf in _MM_ALLOWED else None)
     except Exception as e:
         return jsonify({'success': False, 'error': 'Multi-model analysis failed: ' + str(e)[:200]}), 500
     if not r.get('rows'):
@@ -31590,6 +31625,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <span style="display:inline-flex;gap:4px;align-items:center"><button class="mv-analyse-btn" id="mvOfcBtn" type="button">Orderflow chart</button>
               <select id="mvOfcTf" title="Chart timeframe" style="padding:6px 8px;border:1px solid #e6e1d6;border-radius:8px;font-size:12px"><option value="5m">5m</option><option value="15m">15m</option><option value="30m">30m</option><option value="1h">1h</option><option value="1d">1d</option></select></span>
             <button class="mv-analyse-btn" id="mvMmBtn" type="button">Multi Model</button>
+            <span style="display:inline-flex;gap:4px;align-items:center"><button class="mv-analyse-btn" id="mvMmRunBtn" type="button" title="Re-runs the Multi Model analysis on the selected timeframe, repeating every bar, and keeps the history. Press again to stop.">Run Multi Model</button>
+              <select id="mvMmRunTf" title="Timeframe for Run Multi Model" style="padding:6px 8px;border:1px solid #e6e1d6;border-radius:8px;font-size:12px"><option>1m</option><option>3m</option><option selected>5m</option><option>15m</option><option>30m</option><option>1h</option><option>1d</option></select></span>
             <button class="mv-analyse-btn" id="mvMm5Btn" type="button" title="Re-runs the Multi Model analysis on the 5-minute timeframe every 5 minutes and keeps the earlier results. Press again to stop.">5m Multi Model</button>
             <button class="mv-analyse-btn" id="mvScBtn" type="button">Scalping</button>
             <button class="mv-analyse-btn" id="mvHfBtn" type="button">High frequency analysis</button>
@@ -31649,6 +31686,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <div id="mvOfcOut" style="margin-top:12px"></div>
           <div id="mvMmOut" style="margin-top:12px"></div>
           <div id="mvMm5Out" style="margin-top:12px"></div>
+          <div id="mvMmRunOut" style="margin-top:12px"></div>
           <div id="mvScOut" style="margin-top:12px"></div>
           <div id="mvHfOut" style="margin-top:12px"></div>
           <div id="mvPsOut" style="margin-top:12px"></div>
@@ -32631,7 +32669,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       h += '<div class="mv-lbl" style="margin:12px 0 2px">ENTRY / SL / TP FROM THE GAMMA LEVELS</div>' + planCards(d.plans) + optCards(d);
       return h + '<div style="margin-top:10px">' + commentsHtml(d.comments) + '</div>';
     }
-    var MM_COLS = [['of', 'Order flow analysis'], ['mp', 'Market profile &amp; Volume flow'], ['vp', 'Volume-Price'], ['mtf', 'Multi time frame analysis'], ['quant', 'Quant'], ['ov', 'Overall analysis'], ['ob', 'Options buying'], ['gs', 'Gamma scalping'], ['gx', 'GEX']];
+    var MM_COLS = [['of', 'Order flow analysis'], ['mp', 'Market profile &amp; Volume flow'], ['vp', 'Volume-Price'], ['ivb', 'IVB'], ['mtf', 'Multi time frame analysis'], ['quant', 'Quant'], ['ov', 'Overall analysis'], ['ob', 'Options buying'], ['gs', 'Gamma scalping'], ['gx', 'GEX']];
     function mmCell(c) {
       if (!c) return '<td style="color:#b5ae9c">—</td>';
       var cls = c.s == null ? '' : (c.s >= 0.15 ? 'mv-bias-bull' : (c.s <= -0.15 ? 'mv-bias-bear' : ''));
@@ -32691,6 +32729,55 @@ HTML_PAGE = r"""<!DOCTYPE html>
         mm5.err = '';
         mm5.timer = setInterval(mm5Run, 300000);
         mm5Run();
+      });
+    })();
+    var mmr = { timer: null, sym: null, tf: '5m', hist: [], busy: false, next: 0, err: '' };
+    var MMR_MS = { '1m': 60000, '3m': 180000, '5m': 300000, '15m': 900000, '30m': 1800000, '1h': 3600000, '1d': 3600000 };
+    function mmrEvery(tf) { return tf === '1d' ? 'hour (the daily bar updates live)' : (tf === '1h' ? 'hour' : tf.replace('m', ' minutes').replace(/^1 minutes/, 'minute')); }
+    function mmrRender() {
+      var out = document.getElementById('mvMmRunOut'), btn = document.getElementById('mvMmRunBtn'), sel = document.getElementById('mvMmRunTf');
+      if (!out) return;
+      var run = !!mmr.timer;
+      if (btn) btn.textContent = run ? '■ Stop Multi Model (' + mmr.tf + ')' : 'Run Multi Model';
+      var st = run ? ('Running on ' + esc(mmr.sym) + ' — ' + mmr.tf + ' timeframe, refreshes every ' + mmrEvery(mmr.tf) + (mmr.busy ? ' (analysing now…)' : (mmr.next ? '; next run at ' + new Date(mmr.next).toLocaleTimeString() : ''))) : ('Stopped — ' + mmr.hist.length + ' earlier result(s) kept');
+      out.innerHTML = '<div class="mv-lbl" style="margin-bottom:6px">' + esc(mmr.tf.toUpperCase()) + ' MULTI MODEL (CONTINUOUS) — ' + esc(mmr.sym || '') + '</div><div style="font-size:12px;color:' + (run ? '#1a7f4b' : '#8a8474') + ';margin-bottom:6px">' + st + '. Press the button again to ' + (run ? 'stop' : 'start') + '.</div>' +
+        (mmr.err ? '<div style="font-size:12px;color:#c0392b;margin-bottom:6px">' + esc(mmr.err) + '</div>' : '') +
+        (mmr.hist.length ? '<div class="mv-tf-table-wrap"><table class="mv-tf-table">' + mmHead('Time (newest first)') + '<tbody>' + mmr.hist.map(function(h) { return mmRow(h.row, new Date(h.ts * 1000).toLocaleTimeString()); }).join('') + '</tbody></table></div>' +
+          '<div style="font-size:11.5px;color:#5b5648;margin-top:6px">' + esc(mmr.hist[0].note) + ' Results stay on this page until you reload it or switch symbol.</div>' : '');
+    }
+    function mmrRun() {
+      if (mmr.busy || !mmr.timer) return;
+      if (curTv !== mmr.sym) { mmrStop(); mmr.err = 'Stopped: the symbol changed.'; mmrRender(); return; }
+      mmr.busy = true; mmr.err = ''; mmrRender();
+      var tf = mmr.tf, ms = MMR_MS[tf];
+      fetch('/api/dashboard/multimodel?tf=' + tf + '&tv=' + encodeURIComponent(mmr.sym)).then(function(r) { return r.json(); }).then(function(d) {
+        mmr.busy = false;
+        if (tf !== mmr.tf) return;
+        if (!d || !d.success) { mmr.err = 'Last run failed: ' + ((d && d.error) || 'error') + ' — will retry.'; }
+        else if (mmr.sym === d.tvSymbol) { mmr.hist.unshift({ ts: d.ts, row: d.rows[0], note: d.note }); if (mmr.hist.length > 200) mmr.hist.length = 200; }
+        mmr.next = Date.now() + ms; mmrRender();
+      }).catch(function() { mmr.busy = false; mmr.err = 'Network error — will retry.'; mmr.next = Date.now() + ms; mmrRender(); });
+    }
+    function mmrStop() { if (mmr.timer) clearInterval(mmr.timer); mmr.timer = null; mmr.next = 0; }
+    function mmrStart() {
+      var sel = document.getElementById('mvMmRunTf');
+      mmr.tf = sel ? sel.value : '5m';
+      if (mmr.sym !== curTv) mmr.sym = curTv;
+      mmr.hist = []; mmr.err = ''; mmr.busy = false;
+      mmr.timer = setInterval(mmrRun, MMR_MS[mmr.tf]);
+      mmrRun();
+    }
+    (function() {
+      var b = document.getElementById('mvMmRunBtn'), sel = document.getElementById('mvMmRunTf');
+      if (!b) return;
+      b.addEventListener('click', function() {
+        var out = document.getElementById('mvMmRunOut');
+        if (mmr.timer) { mmrStop(); mmrRender(); return; }
+        if (!curTv) { out.innerHTML = '<div class="mv-unavail">Run Analyse first.</div>'; return; }
+        mmrStart();
+      });
+      if (sel) sel.addEventListener('change', function() {
+        if (mmr.timer) { mmrStop(); mmrStart(); }      // a new timeframe starts a fresh history
       });
     })();
     function renderOfc(d) {
