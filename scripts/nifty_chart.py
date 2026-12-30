@@ -22132,10 +22132,19 @@ def _tv_auth_token():
             ck = 'sessionid=' + sid
             if sg:
                 ck += '; sessionid_sign=' + sg
-            r = cffi_requests.get('https://www.tradingview.com/', headers={'Cookie': ck, 'Accept-Language': 'en-US,en;q=0.9'}, impersonate='chrome', timeout=15)
-            m = re.search(r'"auth_token":"([^"]+)"', r.text)
+            m, notes = None, []
+            for url_ in ('https://www.tradingview.com/', 'https://in.tradingview.com/', 'https://www.tradingview.com/chart/'):
+                try:
+                    r = cffi_requests.get(url_, headers={'Cookie': ck, 'Accept-Language': 'en-US,en;q=0.9'}, impersonate='chrome', timeout=15)
+                except Exception as e_:
+                    notes.append('%s: %s' % (url_.split('/')[2], str(e_)[:60])); continue
+                m = re.search(r'"auth_token":"([^"]+)"', r.text)
+                if m:
+                    break
+                notes.append('%s: HTTP %s, %d bytes, %s' % (url_.split('/')[2] + url_.split('com')[-1], r.status_code, len(r.text),
+                             'looks logged-out (cookie not accepted)' if '"is_authenticated":false' in r.text or '"user":null' in r.text or 'Sign in' in r.text[:200000] and '"username"' not in r.text else 'no token in page'))
             if not m:
-                raise ValueError('auth_token not found - the TV_SESSIONID cookie is invalid or expired (log in again and copy the new sessionid)')
+                raise ValueError('auth_token not found - ' + '; '.join(notes))
             _TV_AUTH.update(tok=m.group(1), src='TV_SESSIONID', err=None)
             return _TV_AUTH['tok']
         except Exception as e:
